@@ -819,22 +819,28 @@ void AppUI::renderParameterManagerTab() {
 
                 ImGui::TableNextRow();
 
-                // Column 1: Code
+                // Highlight selected row background cleanly without mouse hit-box interference
+                if (isSelected) {
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ImGui::GetColorU32(ImVec4(0.0f, 0.45f, 0.70f, 0.30f)));
+                }
+
+                ImGui::PushID((int)p.address);
+
+                // Column 1: Code (Click to inspect)
                 ImGui::TableNextColumn();
-                if (ImGui::Selectable(p.code.c_str(), isSelected, ImGuiSelectableFlags_SpanAllColumns)) {
+                if (ImGui::Selectable(p.code.c_str(), isSelected, ImGuiSelectableFlags_None)) {
                     m_selectedParamAddr = p.address;
-                    if (isRead) {
-                        m_paramEditValues[p.address] = (float)rawVal * p.scale;
-                    }
                 }
 
                 // Column 2: Address
                 ImGui::TableNextColumn();
                 ImGui::TextDisabled("0x%04X", p.address);
 
-                // Column 3: Name
+                // Column 3: Name (Click to inspect)
                 ImGui::TableNextColumn();
-                ImGui::Text("%s", p.name.c_str());
+                if (ImGui::Selectable(p.name.c_str(), isSelected, ImGuiSelectableFlags_None)) {
+                    m_selectedParamAddr = p.address;
+                }
 
                 // Column 4: Current VFD Value
                 ImGui::TableNextColumn();
@@ -855,9 +861,8 @@ void AppUI::renderParameterManagerTab() {
                     for (const auto& opt : p.options) {
                         if (opt.value == curOptVal) { preview = opt.label.c_str(); break; }
                     }
-                    std::string comboId = "##Combo_" + p.code;
                     ImGui::PushItemWidth(-1);
-                    if (ImGui::BeginCombo(comboId.c_str(), preview)) {
+                    if (ImGui::BeginCombo("##OptCombo", preview)) {
                         for (const auto& opt : p.options) {
                             bool isOptSel = (opt.value == curOptVal);
                             if (ImGui::Selectable(opt.label.c_str(), isOptSel)) {
@@ -870,10 +875,9 @@ void AppUI::renderParameterManagerTab() {
                     ImGui::PopItemWidth();
                 } else {
                     // Numeric input box
-                    std::string inputId = "##Input_" + p.code;
                     ImGui::PushItemWidth(-1);
                     float curVal = m_paramEditValues[p.address];
-                    if (ImGui::InputFloat(inputId.c_str(), &curVal, p.scale, p.scale * 10.0f, (p.decimals == 2) ? "%.2f" : ((p.decimals == 1) ? "%.1f" : "%.0f"))) {
+                    if (ImGui::InputFloat("##NumInput", &curVal, p.scale, p.scale * 10.0f, (p.decimals == 2) ? "%.2f" : ((p.decimals == 1) ? "%.1f" : "%.0f"))) {
                         if (curVal < p.minVal) curVal = p.minVal;
                         if (curVal > p.maxVal) curVal = p.maxVal;
                         m_paramEditValues[p.address] = curVal;
@@ -883,21 +887,21 @@ void AppUI::renderParameterManagerTab() {
 
                 // Column 6: Actions (Write EEPROM / Read)
                 ImGui::TableNextColumn();
-                std::string readBtnId = "R##" + p.code;
-                if (ImGui::SmallButton(readBtnId.c_str())) {
+                if (ImGui::SmallButton(" Read ")) {
                     m_controller.readParameter(p.address);
                 }
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Read this single parameter from VFD");
 
                 if (!p.isReadOnly) {
                     ImGui::SameLine();
-                    std::string writeBtnId = "Write##" + p.code;
-                    if (ImGui::SmallButton(writeBtnId.c_str())) {
+                    if (ImGui::SmallButton(" Write ")) {
                         uint16_t toWrite = p.toRawValue(m_paramEditValues[p.address]);
                         m_controller.writeParameter(p.address, toWrite, true);
                     }
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Write and save to permanent EEPROM Flash");
                 }
+
+                ImGui::PopID();
             }
             ImGui::EndTable();
         }

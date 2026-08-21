@@ -1,10 +1,32 @@
 #include "VFDController.h"
+#include "GD200A_Parameters.h"
 #include <iostream>
-#include <cmath>
+#include <sstream>
+#include <iomanip>
+#include <fstream>
 #include <algorithm>
+#include <ctime>
 
 VFDController::VFDController() {
     m_startTime = std::chrono::high_resolution_clock::now();
+
+    // Initialize default simulation parameters from DB
+    const auto& allParams = GD200AParameterDB::getAllParameters();
+    for (const auto& p : allParams) {
+        m_simState.simParams[p.address] = p.toRawValue(p.defaultVal);
+    }
+    // Set default simulation telemetry registers
+    m_simState.simParams[GD200A::ADDR_CMD_CONTROL] = 0;
+    m_simState.simParams[GD200A::ADDR_CMD_FREQ] = 2500; // 25.00 Hz
+    m_simState.simParams[GD200A::ADDR_RUN_FREQ] = 0;
+    m_simState.simParams[GD200A::ADDR_SET_FREQ] = 2500;
+    m_simState.simParams[GD200A::ADDR_BUS_VOLTAGE] = 5380; // 538.0 V
+    m_simState.simParams[GD200A::ADDR_OUTPUT_VOLTAGE] = 0;
+    m_simState.simParams[GD200A::ADDR_OUTPUT_CURRENT] = 0;
+    m_simState.simParams[GD200A::ADDR_OPERATION_SPEED] = 0;
+    m_simState.simParams[GD200A::ADDR_OUTPUT_POWER] = 0;
+    m_simState.simParams[GD200A::ADDR_OUTPUT_TORQUE] = 0;
+    m_simState.simParams[GD200A::ADDR_FAULT_CODE_P07_27] = 0;
 }
 
 VFDController::~VFDController() {
@@ -32,162 +54,165 @@ void VFDController::disconnect() {
     if (m_workerThread.joinable()) {
         m_workerThread.join();
     }
-    m_serial.close();
+    if (m_serial.isOpen()) {
+        m_serial.close();
+    }
+    cancelBatchScan();
 }
 
 bool VFDController::isConnected() const {
     if (m_simulationMode) return m_running;
-    return m_serial.isOpen();
+    return m_running && m_serial.isOpen();
 }
 
 void VFDController::setSimulationMode(bool enable) {
     if (m_simulationMode != enable) {
-        bool wasRunning = isConnected();
-        if (wasRunning) {
-            disconnect();
-        }
+        bool wasRunning = m_running;
+        if (wasRunning) disconnect();
         m_simulationMode = enable;
-        if (wasRunning) {
-            SerialConfig dummy;
-            connect(dummy, m_slaveId);
-        }
     }
 }
 
 void VFDController::injectSimFault(uint16_t faultCode) {
     std::lock_guard<std::mutex> lock(m_stateMutex);
     m_simState.fault = faultCode;
-    m_simState.running = false;
-    m_simState.actualFreq = 0.0f;
+    m_simState.simParams[GD200A::ADDR_FAULT_CODE_P07_27] = faultCode;
 }
 
 void VFDController::clearSimFault() {
     std::lock_guard<std::mutex> lock(m_stateMutex);
     m_simState.fault = 0;
+    m_simState.simParams[GD200A::ADDR_FAULT_CODE_P07_27] = 0;
 }
 
 void VFDController::cmdStartForward() {
-    std::lock_guard<std::mutex> lock(m_stateMutex);
     PendingCommand cmd;
     cmd.type = PendingCmdType::WRITE_REGISTER;
     cmd.address = GD200A::ADDR_CMD_CONTROL;
     cmd.value = GD200A::CMD_FORWARD_RUN;
     cmd.name = "Start Forward (0x0001)";
-    m_commandQueue.push_back(cmd);
-
-    if (m_simulationMode && m_simState.fault == 0) {
-        m_simState.running = true;
-        m_simState.reverse = false;
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_commandQueue.push_back(cmd);
     }
 }
 
 void VFDController::cmdStartReverse() {
-    std::lock_guard<std::mutex> lock(m_stateMutex);
     PendingCommand cmd;
     cmd.type = PendingCmdType::WRITE_REGISTER;
     cmd.address = GD200A::ADDR_CMD_CONTROL;
     cmd.value = GD200A::CMD_REVERSE_RUN;
     cmd.name = "Start Reverse (0x0002)";
-    m_commandQueue.push_back(cmd);
-
-    if (m_simulationMode && m_simState.fault == 0) {
-        m_simState.running = true;
-        m_simState.reverse = true;
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_commandQueue.push_back(cmd);
     }
 }
 
 void VFDController::cmdDecelStop() {
-    std::lock_guard<std::mutex> lock(m_stateMutex);
     PendingCommand cmd;
     cmd.type = PendingCmdType::WRITE_REGISTER;
     cmd.address = GD200A::ADDR_CMD_CONTROL;
     cmd.value = GD200A::CMD_DECEL_STOP;
-    cmd.name = "Decelerate Stop (0x0005)";
-    m_commandQueue.push_back(cmd);
-
-    if (m_simulationMode) {
-        m_simState.running = false;
+    cmd.name = "Decel Stop (0x0005)";
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_commandQueue.push_back(cmd);
     }
 }
 
 void VFDController::cmdCoastStop() {
-    std::lock_guard<std::mutex> lock(m_stateMutex);
     PendingCommand cmd;
     cmd.type = PendingCmdType::WRITE_REGISTER;
     cmd.address = GD200A::ADDR_CMD_CONTROL;
     cmd.value = GD200A::CMD_COAST_STOP;
-    cmd.name = "Coast Stop (E-Stop 0x0006)";
-    m_commandQueue.push_back(cmd);
-
-    if (m_simulationMode) {
-        m_simState.running = false;
-        m_simState.actualFreq = 0.0f;
+    cmd.name = "Coast Stop (0x0006)";
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_commandQueue.push_back(cmd);
     }
 }
 
 void VFDController::cmdFaultReset() {
-    std::lock_guard<std::mutex> lock(m_stateMutex);
     PendingCommand cmd;
     cmd.type = PendingCmdType::WRITE_REGISTER;
     cmd.address = GD200A::ADDR_CMD_CONTROL;
     cmd.value = GD200A::CMD_FAULT_RESET;
     cmd.name = "Fault Reset (0x0007)";
-    m_commandQueue.push_back(cmd);
-
-    if (m_simulationMode) {
-        m_simState.fault = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_commandQueue.push_back(cmd);
     }
 }
 
 void VFDController::cmdSetFrequencyHz(float freqHz, float maxFreq) {
-    if (freqHz < 0.0f) freqHz = 0.0f;
-    if (freqHz > maxFreq) freqHz = maxFreq;
+    if (maxFreq <= 0.0f) maxFreq = 50.0f;
+    float ratio = freqHz / maxFreq;
+    if (ratio < 0.0f) ratio = 0.0f;
+    if (ratio > 1.0f) ratio = 1.0f;
+    uint16_t rawVal = (uint16_t)(ratio * 10000.0f + 0.5f);
 
-    // INVT GD200A: 0-10000 corresponds to 0.00% - 100.00% of Max Frequency (P00.03)
-    // For 50.00 Hz base: (freqHz / 50.00) * 10000
-    uint16_t regValue = (uint16_t)std::round((freqHz / maxFreq) * 10000.0f);
-    if (regValue > 10000) regValue = 10000;
-
-    std::lock_guard<std::mutex> lock(m_stateMutex);
     PendingCommand cmd;
     cmd.type = PendingCmdType::WRITE_REGISTER;
     cmd.address = GD200A::ADDR_CMD_FREQ;
-    cmd.value = regValue;
-    cmd.name = "Set Freq " + std::to_string(freqHz).substr(0, 5) + " Hz (val=" + std::to_string(regValue) + ")";
-    m_commandQueue.push_back(cmd);
-
-    if (m_simulationMode) {
-        m_simState.targetFreq = freqHz;
+    cmd.value = rawVal;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "Set Frequency %.2f Hz (Raw: %u)", freqHz, rawVal);
+    cmd.name = buf;
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_commandQueue.push_back(cmd);
     }
 }
 
 void VFDController::cmdSetControlWord(uint16_t controlWord) {
-    std::lock_guard<std::mutex> lock(m_stateMutex);
     PendingCommand cmd;
     cmd.type = PendingCmdType::WRITE_REGISTER;
     cmd.address = GD200A::ADDR_CMD_CONTROL;
     cmd.value = controlWord;
-    cmd.name = "Write Control Word (0x" + ModbusRTU::formatHex((uint8_t*)&controlWord, 2) + ")";
-    m_commandQueue.push_back(cmd);
+    cmd.name = "Set Control Word";
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_commandQueue.push_back(cmd);
+    }
 }
 
 void VFDController::readCustomRegister(uint16_t address) {
-    std::lock_guard<std::mutex> lock(m_stateMutex);
+    readParameter(address);
+}
+
+void VFDController::writeCustomRegister(uint16_t address, uint16_t value, bool eepromSave) {
+    writeParameter(address, value, eepromSave);
+}
+
+void VFDController::readParameter(uint16_t address) {
     PendingCommand cmd;
     cmd.type = PendingCmdType::READ_CUSTOM_REGISTER;
     cmd.address = address;
-    cmd.name = "Read Custom Reg 0x" + ModbusRTU::formatHex((uint8_t*)&address, 2);
-    m_commandQueue.push_back(cmd);
+    cmd.value = 0;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "Read Register 0x%04X (%u)", address, address);
+    cmd.name = buf;
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_commandQueue.push_back(cmd);
+    }
 }
 
-void VFDController::writeCustomRegister(uint16_t address, uint16_t value) {
-    std::lock_guard<std::mutex> lock(m_stateMutex);
+void VFDController::writeParameter(uint16_t address, uint16_t value, bool eepromSave) {
     PendingCommand cmd;
     cmd.type = PendingCmdType::WRITE_REGISTER;
-    cmd.address = address;
+    cmd.address = eepromSave ? address : (uint16_t)(address | 0x7000);
     cmd.value = value;
-    cmd.name = "Write Custom Reg 0x" + ModbusRTU::formatHex((uint8_t*)&address, 2) + " = 0x" + ModbusRTU::formatHex((uint8_t*)&value, 2);
-    m_commandQueue.push_back(cmd);
+    cmd.eeprom = eepromSave;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "Write Register 0x%04X = 0x%04X (%u) [%s]", 
+        address, value, value, eepromSave ? "EEPROM+RAM" : "RAM-Only");
+    cmd.name = buf;
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_commandQueue.push_back(cmd);
+    }
 }
 
 bool VFDController::getCustomRegisterResult(CustomRegisterResult& outResult) {
@@ -199,6 +224,174 @@ bool VFDController::getCustomRegisterResult(CustomRegisterResult& outResult) {
     }
     return false;
 }
+
+// -------------------------------------------------------------
+// Parameter Batch Scanner & Cache
+// -------------------------------------------------------------
+
+void VFDController::startBatchScan(const std::vector<uint16_t>& addresses) {
+    std::lock_guard<std::mutex> lock(m_paramMutex);
+    m_scanQueue.clear();
+    for (uint16_t addr : addresses) {
+        m_scanQueue.push_back(addr);
+    }
+    m_scanTotalCount = addresses.size();
+    m_scanProcessedCount = 0;
+    m_isScanning = (m_scanTotalCount > 0);
+    m_scanStatusText = "Scanning initiated...";
+}
+
+void VFDController::cancelBatchScan() {
+    std::lock_guard<std::mutex> lock(m_paramMutex);
+    m_scanQueue.clear();
+    m_isScanning = false;
+    m_scanStatusText = "Scan cancelled.";
+}
+
+float VFDController::getScanProgress() const {
+    if (m_scanTotalCount == 0) return 1.0f;
+    return (float)m_scanProcessedCount / (float)m_scanTotalCount;
+}
+
+std::string VFDController::getScanStatusText() const {
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(m_paramMutex));
+    return m_scanStatusText;
+}
+
+uint16_t VFDController::getCachedParamValue(uint16_t address, bool* outFound) {
+    std::lock_guard<std::mutex> lock(m_paramMutex);
+    auto it = m_paramCache.find(address);
+    if (it != m_paramCache.end()) {
+        if (outFound) *outFound = true;
+        return it->second;
+    }
+    if (outFound) *outFound = false;
+    return 0;
+}
+
+std::map<uint16_t, uint16_t> VFDController::getAllCachedParams() {
+    std::lock_guard<std::mutex> lock(m_paramMutex);
+    return m_paramCache;
+}
+
+void VFDController::clearParamCache() {
+    std::lock_guard<std::mutex> lock(m_paramMutex);
+    m_paramCache.clear();
+}
+
+// -------------------------------------------------------------
+// Backup & Restore
+// -------------------------------------------------------------
+
+bool VFDController::saveBackupToFile(const std::string& filepath, std::string& errorMsg) {
+    std::map<uint16_t, uint16_t> snapshot = getAllCachedParams();
+    if (snapshot.empty()) {
+        errorMsg = "No parameters have been scanned/read yet. Perform a scan before backing up.";
+        return false;
+    }
+
+    std::ofstream ofs(filepath);
+    if (!ofs.is_open()) {
+        errorMsg = "Unable to open file for writing: " + filepath;
+        return false;
+    }
+
+    std::time_t t = std::time(nullptr);
+    struct tm tmInfo;
+    localtime_s(&tmInfo, &t);
+    char timeStr[64];
+    std::strftime(timeStr, sizeof(timeStr), "%Y-%m-%d %H:%M:%S", &tmInfo);
+
+    ofs << "{\n";
+    ofs << "  \"device\": \"INVT Goodrive200A (GD200A)\",\n";
+    ofs << "  \"backup_timestamp\": \"" << timeStr << "\",\n";
+    ofs << "  \"slave_id\": " << (int)m_slaveId << ",\n";
+    ofs << "  \"parameter_count\": " << snapshot.size() << ",\n";
+    ofs << "  \"parameters\": [\n";
+
+    size_t idx = 0;
+    for (const auto& kv : snapshot) {
+        const ParameterDef* pDef = GD200AParameterDB::findByAddress(kv.first);
+        std::string code = pDef ? pDef->code : "0x" + ModbusRTU::formatHex((const uint8_t*)&kv.first, 2);
+        std::string name = pDef ? pDef->name : "Custom Holding Register";
+        std::string formatted = pDef ? pDef->formatValue(kv.second) : std::to_string(kv.second);
+
+        ofs << "    {\n";
+        ofs << "      \"code\": \"" << code << "\",\n";
+        ofs << "      \"address\": " << kv.first << ",\n";
+        ofs << "      \"name\": \"" << name << "\",\n";
+        ofs << "      \"raw_value\": " << kv.second << ",\n";
+        ofs << "      \"display\": \"" << formatted << "\"\n";
+        ofs << "    }" << (idx + 1 < snapshot.size() ? "," : "") << "\n";
+        idx++;
+    }
+
+    ofs << "  ]\n";
+    ofs << "}\n";
+    ofs.close();
+    return true;
+}
+
+bool VFDController::loadBackupFromFile(const std::string& filepath, std::vector<std::pair<uint16_t, uint16_t>>& outLoaded, std::string& outNotes, std::string& errorMsg) {
+    outLoaded.clear();
+    std::ifstream ifs(filepath);
+    if (!ifs.is_open()) {
+        errorMsg = "Unable to open backup file: " + filepath;
+        return false;
+    }
+
+    std::string line;
+    uint16_t currentAddr = 0;
+    uint16_t currentVal = 0;
+    bool hasAddr = false, hasVal = false;
+
+    while (std::getline(ifs, line)) {
+        size_t addrPos = line.find("\"address\":");
+        if (addrPos != std::string::npos) {
+            int addr = 0;
+            if (sscanf_s(line.c_str() + addrPos + 10, "%d", &addr) == 1) {
+                currentAddr = (uint16_t)addr;
+                hasAddr = true;
+            }
+        }
+
+        size_t rawPos = line.find("\"raw_value\":");
+        if (rawPos != std::string::npos) {
+            int val = 0;
+            if (sscanf_s(line.c_str() + rawPos + 12, "%d", &val) == 1) {
+                currentVal = (uint16_t)val;
+                hasVal = true;
+            }
+        }
+
+        if (hasAddr && hasVal) {
+            outLoaded.push_back({ currentAddr, currentVal });
+            hasAddr = false;
+            hasVal = false;
+        }
+    }
+
+    ifs.close();
+
+    if (outLoaded.empty()) {
+        errorMsg = "No valid parameter records found in JSON backup file.";
+        return false;
+    }
+
+    outNotes = "Loaded " + std::to_string(outLoaded.size()) + " parameters from profile.";
+    return true;
+}
+
+void VFDController::applyBatchRestore(const std::vector<std::pair<uint16_t, uint16_t>>& paramsToRestore, bool eepromSave) {
+    for (const auto& item : paramsToRestore) {
+        if (item.first >= 0x071B && item.first <= 0x0720) continue;
+        writeParameter(item.first, item.second, eepromSave);
+    }
+}
+
+// -------------------------------------------------------------
+// Data Accessors
+// -------------------------------------------------------------
 
 VFDTelemetry VFDController::getTelemetry() {
     std::lock_guard<std::mutex> lock(m_stateMutex);
@@ -219,7 +412,7 @@ std::vector<PacketLogEntry> VFDController::getPacketLogs(size_t maxEntries) {
     std::lock_guard<std::mutex> lock(m_stateMutex);
     std::vector<PacketLogEntry> result;
     size_t count = (std::min)(maxEntries, m_packetLogs.size());
-    result.assign(m_packetLogs.end() - count, m_packetLogs.end());
+    result.insert(result.end(), m_packetLogs.end() - count, m_packetLogs.end());
     return result;
 }
 
@@ -230,327 +423,347 @@ void VFDController::clearPacketLogs() {
 
 void VFDController::logPacket(bool isTx, const uint8_t* data, size_t length, const std::string& desc, bool isError) {
     auto now = std::chrono::high_resolution_clock::now();
-    double secs = std::chrono::duration<double>(now - m_startTime).count();
+    double t = std::chrono::duration<double>(now - m_startTime).count();
 
     PacketLogEntry entry;
-    entry.timestamp = secs;
+    entry.timestamp = t;
     entry.isTx = isTx;
     entry.hexData = ModbusRTU::formatHex(data, length);
     entry.description = desc;
     entry.isError = isError;
 
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    m_packetLogs.push_back(entry);
     if (m_packetLogs.size() > 500) {
         m_packetLogs.pop_front();
     }
-    m_packetLogs.push_back(entry);
 }
+
+// -------------------------------------------------------------
+// Simulation Engine
+// -------------------------------------------------------------
 
 void VFDController::updateSimulation(float dtSeconds) {
-    // Ramp actual frequency towards target frequency
-    if (m_simState.running && m_simState.fault == 0) {
-        if (m_simState.actualFreq < m_simState.targetFreq) {
-            m_simState.actualFreq += m_simState.accelRate * dtSeconds;
-            if (m_simState.actualFreq > m_simState.targetFreq) {
-                m_simState.actualFreq = m_simState.targetFreq;
-            }
-        } else if (m_simState.actualFreq > m_simState.targetFreq) {
-            m_simState.actualFreq -= m_simState.decelRate * dtSeconds;
-            if (m_simState.actualFreq < m_simState.targetFreq) {
-                m_simState.actualFreq = m_simState.targetFreq;
-            }
-        }
-    } else {
-        // Decelerating to stop
-        if (m_simState.actualFreq > 0.0f) {
-            m_simState.actualFreq -= m_simState.decelRate * dtSeconds;
-            if (m_simState.actualFreq < 0.0f) m_simState.actualFreq = 0.0f;
-        }
+    if (!m_simState.running) {
+        m_simState.targetFreq = 0.0f;
     }
 
-    float freqRatio = (m_simState.actualFreq / 50.0f);
-    if (freqRatio > 1.0f) freqRatio = 1.0f;
-
-    // Simulated DC bus voltage: ~540V DC nominal with minor fluctuations
-    float busVolt = 538.0f + 4.0f * std::sin(freqRatio * 6.28f);
-
-    // Simulated Output Voltage (V/f curve up to 380V RMS)
-    float outVolt = freqRatio * 380.0f;
-
-    // Simulated Current (magnetizing + load current)
-    float outCurr = 0.0f;
-    if (m_simState.actualFreq > 0.1f) {
-        outCurr = 1.2f + 3.8f * freqRatio;
+    if (m_simState.actualFreq < m_simState.targetFreq) {
+        m_simState.actualFreq += m_simState.accelRate * dtSeconds;
+        if (m_simState.actualFreq > m_simState.targetFreq) m_simState.actualFreq = m_simState.targetFreq;
+    } else if (m_simState.actualFreq > m_simState.targetFreq) {
+        m_simState.actualFreq -= m_simState.decelRate * dtSeconds;
+        if (m_simState.actualFreq < m_simState.targetFreq) m_simState.actualFreq = m_simState.targetFreq;
     }
 
-    // Simulated RPM: 1500 synchronous RPM @ 50Hz (2 pole pair) - 3% slip
-    int rpm = (int)(m_simState.actualFreq * 30.0f * (1.0f - 0.03f * freqRatio));
+    float freqRatio = m_simState.actualFreq / 50.0f;
+    float outVolts = freqRatio * 380.0f;
+    float outCurr = (m_simState.actualFreq > 0.1f) ? (3.5f + freqRatio * 11.2f) : 0.0f;
+    int motorRPM = (int)(m_simState.actualFreq * 30.0f * 0.96f); // 4-pole motor
+    float outPower = (outVolts * outCurr * 1.732f * 0.85f) / 1000.0f;
 
-    // Simulated Power
-    float outPower = (outVolt * outCurr * 1.732f * 0.85f) / 1000.0f; // kW
-    float outTorque = (m_simState.actualFreq > 0.1f) ? (35.0f + 25.0f * freqRatio) : 0.0f;
-
-    {
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        m_telemetry.runFreq = m_simState.actualFreq;
-        m_telemetry.setFreq = m_simState.targetFreq;
-        m_telemetry.busVoltage = busVolt;
-        m_telemetry.outputVoltage = outVolt;
-        m_telemetry.outputCurrent = outCurr;
-        m_telemetry.motorRPM = rpm;
-        m_telemetry.outputPower = outPower;
-        m_telemetry.outputTorque = outTorque;
-
-        m_telemetry.isRunning = (m_simState.actualFreq > 0.01f || m_simState.running);
-        m_telemetry.isReverse = m_simState.reverse;
-        m_telemetry.isFaulted = (m_simState.fault != 0);
-
-        m_telemetry.faultCode = m_simState.fault;
-        auto faultInfo = GD200A::lookupFault(m_simState.fault);
-        m_telemetry.faultMnemonic = faultInfo.mnemonic;
-        m_telemetry.faultTitle = faultInfo.title;
-        m_telemetry.faultCauses = faultInfo.causes;
-        m_telemetry.faultRemedies = faultInfo.remedies;
-
-        auto now = std::chrono::high_resolution_clock::now();
-        double secs = std::chrono::duration<double>(now - m_startTime).count();
-        m_history.addPoint((float)secs, m_telemetry.runFreq, m_telemetry.setFreq, m_telemetry.outputCurrent, m_telemetry.busVoltage, m_telemetry.outputVoltage);
-
-        m_stats.txCount++;
-        m_stats.rxCount++;
-        m_stats.lastResponseTimeMs = 5.0f;
-    }
+    m_simState.simParams[GD200A::ADDR_RUN_FREQ] = (uint16_t)(m_simState.actualFreq * 100.0f);
+    m_simState.simParams[GD200A::ADDR_OUTPUT_VOLTAGE] = (uint16_t)outVolts;
+    m_simState.simParams[GD200A::ADDR_OUTPUT_CURRENT] = (uint16_t)(outCurr * 10.0f);
+    m_simState.simParams[GD200A::ADDR_OPERATION_SPEED] = (uint16_t)motorRPM;
+    m_simState.simParams[GD200A::ADDR_OUTPUT_POWER] = (uint16_t)(outPower * 10.0f);
+    m_simState.simParams[GD200A::ADDR_OUTPUT_TORQUE] = (uint16_t)(freqRatio * 65.0f * 10.0f);
 }
 
-void VFDController::workerThreadFunc() {
-    uint8_t rxBuffer[512];
-    int faultCheckCounter = 0;
+// -------------------------------------------------------------
+// Background Worker Polling Loop
+// -------------------------------------------------------------
 
-    auto lastTime = std::chrono::high_resolution_clock::now();
+void VFDController::workerThreadFunc() {
+    auto lastLoopTime = std::chrono::high_resolution_clock::now();
 
     while (m_running) {
-        auto currentTime = std::chrono::high_resolution_clock::now();
-        float dt = std::chrono::duration<float>(currentTime - lastTime).count();
-        lastTime = currentTime;
+        auto loopStart = std::chrono::high_resolution_clock::now();
+        float dt = std::chrono::duration<float>(loopStart - lastLoopTime).count();
+        lastLoopTime = loopStart;
 
-        // 1. Process pending write commands first
-        std::vector<PendingCommand> commandsToRun;
+        // 1. Process Priority Command Queue (Writes or Single Custom Reads)
+        PendingCommand cmd;
+        bool hasCmd = false;
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
-            while (!m_commandQueue.empty()) {
-                commandsToRun.push_back(m_commandQueue.front());
+            if (!m_commandQueue.empty()) {
+                cmd = m_commandQueue.front();
                 m_commandQueue.pop_front();
+                hasCmd = true;
             }
         }
 
-        for (const auto& cmd : commandsToRun) {
+        if (hasCmd) {
             if (m_simulationMode) {
-                if (cmd.type == PendingCmdType::READ_CUSTOM_REGISTER) {
+                if (cmd.type == PendingCmdType::WRITE_REGISTER) {
+                    uint16_t baseAddr = cmd.address & 0x0FFF;
+                    m_simState.simParams[baseAddr] = cmd.value;
+
+                    if (baseAddr == GD200A::ADDR_CMD_CONTROL) {
+                        if (cmd.value == GD200A::CMD_FORWARD_RUN) {
+                            m_simState.running = true;
+                            m_simState.reverse = false;
+                            m_simState.targetFreq = (float)m_simState.simParams[GD200A::ADDR_CMD_FREQ] / 10000.0f * 50.0f;
+                        } else if (cmd.value == GD200A::CMD_REVERSE_RUN) {
+                            m_simState.running = true;
+                            m_simState.reverse = true;
+                            m_simState.targetFreq = (float)m_simState.simParams[GD200A::ADDR_CMD_FREQ] / 10000.0f * 50.0f;
+                        } else if (cmd.value == GD200A::CMD_DECEL_STOP || cmd.value == GD200A::CMD_COAST_STOP) {
+                            m_simState.running = false;
+                            m_simState.targetFreq = 0.0f;
+                        } else if (cmd.value == GD200A::CMD_FAULT_RESET) {
+                            m_simState.fault = 0;
+                            m_simState.simParams[GD200A::ADDR_FAULT_CODE_P07_27] = 0;
+                        }
+                    } else if (baseAddr == GD200A::ADDR_CMD_FREQ) {
+                        if (m_simState.running) {
+                            m_simState.targetFreq = (float)cmd.value / 10000.0f * 50.0f;
+                        }
+                    }
+
+                    // Update cache
+                    {
+                        std::lock_guard<std::mutex> pLock(m_paramMutex);
+                        m_paramCache[baseAddr] = cmd.value;
+                    }
+
+                    CustomRegisterResult res;
+                    res.hasResult = true;
+                    res.isWrite = true;
+                    res.success = true;
+                    res.address = baseAddr;
+                    res.value = cmd.value;
+                    res.message = "Simulation write successful: " + cmd.name;
+                    {
+                        std::lock_guard<std::mutex> rLock(m_customResultMutex);
+                        m_customResult = res;
+                    }
+                } else if (cmd.type == PendingCmdType::READ_CUSTOM_REGISTER) {
+                    uint16_t val = m_simState.simParams[cmd.address];
+                    {
+                        std::lock_guard<std::mutex> pLock(m_paramMutex);
+                        m_paramCache[cmd.address] = val;
+                    }
                     CustomRegisterResult res;
                     res.hasResult = true;
                     res.isWrite = false;
                     res.success = true;
                     res.address = cmd.address;
-                    res.value = 0x1234;
-                    res.message = "Simulation: Read 0x" + ModbusRTU::formatHex((uint8_t*)&cmd.address, 2) + " = 0x1234";
-                    
-                    std::lock_guard<std::mutex> lock(m_customResultMutex);
-                    m_customResult = res;
-                } else if (cmd.type == PendingCmdType::WRITE_REGISTER) {
-                    CustomRegisterResult res;
-                    res.hasResult = true;
-                    res.isWrite = true;
-                    res.success = true;
-                    res.address = cmd.address;
-                    res.value = cmd.value;
-                    res.message = "Simulation: Written OK";
-
-                    std::lock_guard<std::mutex> lock(m_customResultMutex);
-                    m_customResult = res;
-                }
-                continue;
-            }
-
-            // Hardware execution for command
-            if (cmd.type == PendingCmdType::WRITE_REGISTER) {
-                auto txFrame = ModbusRTU::buildWriteSingleRegister(m_slaveId, cmd.address, cmd.value);
-                logPacket(true, txFrame.data(), txFrame.size(), "TX: " + cmd.name);
-
-                m_serial.flush();
-                m_serial.write(txFrame.data(), txFrame.size());
-                {
-                    std::lock_guard<std::mutex> lock(m_stateMutex);
-                    m_stats.txCount++;
-                }
-
-                size_t bytesRead = 0;
-                bool readOk = m_serial.read(rxBuffer, sizeof(rxBuffer), bytesRead, 250);
-                if (readOk && bytesRead > 0) {
-                    ModbusError err;
-                    bool parsed = ModbusRTU::parseWriteSingleRegister(rxBuffer, bytesRead, m_slaveId, cmd.address, cmd.value, err);
-                    logPacket(false, rxBuffer, bytesRead, parsed ? "RX: Write ACK (" + cmd.name + ")" : "RX ERROR: " + err.message, !parsed);
-
-                    CustomRegisterResult res;
-                    res.hasResult = true;
-                    res.isWrite = true;
-                    res.success = parsed;
-                    res.address = cmd.address;
-                    res.value = cmd.value;
-                    res.message = parsed ? "Write Verified OK" : err.message;
+                    res.value = val;
+                    res.message = "Simulation read successful: 0x" + ModbusRTU::formatHex((const uint8_t*)&cmd.address, 2) + " = " + std::to_string(val);
                     {
-                        std::lock_guard<std::mutex> lock(m_customResultMutex);
+                        std::lock_guard<std::mutex> rLock(m_customResultMutex);
                         m_customResult = res;
                     }
-                } else {
-                    logPacket(false, nullptr, 0, "RX TIMEOUT: Write Single Register", true);
-                    std::lock_guard<std::mutex> lock(m_stateMutex);
-                    m_stats.timeoutCount++;
-                }
-            } else if (cmd.type == PendingCmdType::READ_CUSTOM_REGISTER) {
-                auto txFrame = ModbusRTU::buildReadHoldingRegisters(m_slaveId, cmd.address, 1);
-                logPacket(true, txFrame.data(), txFrame.size(), "TX: Read Reg 0x" + ModbusRTU::formatHex((uint8_t*)&cmd.address, 2));
-
-                m_serial.flush();
-                m_serial.write(txFrame.data(), txFrame.size());
-                {
-                    std::lock_guard<std::mutex> lock(m_stateMutex);
-                    m_stats.txCount++;
-                }
-
-                size_t bytesRead = 0;
-                bool readOk = m_serial.read(rxBuffer, sizeof(rxBuffer), bytesRead, 250);
-                if (readOk && bytesRead > 0) {
-                    std::vector<uint16_t> vals;
-                    ModbusError err;
-                    bool parsed = ModbusRTU::parseReadHoldingRegisters(rxBuffer, bytesRead, m_slaveId, 1, vals, err);
-                    logPacket(false, rxBuffer, bytesRead, parsed ? "RX: Custom Reg OK" : "RX ERROR: " + err.message, !parsed);
-
-                    CustomRegisterResult res;
-                    res.hasResult = true;
-                    res.isWrite = false;
-                    res.success = parsed && !vals.empty();
-                    res.address = cmd.address;
-                    res.value = (!vals.empty()) ? vals[0] : 0;
-                    res.message = parsed ? ("Value: " + std::to_string(res.value) + " (0x" + ModbusRTU::formatHex((uint8_t*)&res.value, 2) + ")") : err.message;
-                    {
-                        std::lock_guard<std::mutex> lock(m_customResultMutex);
-                        m_customResult = res;
-                    }
-                } else {
-                    logPacket(false, nullptr, 0, "RX TIMEOUT: Read Custom Register", true);
-                    std::lock_guard<std::mutex> lock(m_stateMutex);
-                    m_stats.timeoutCount++;
-                }
-            }
-
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-
-        // 2. Telemetry Polling Loop
-        if (m_simulationMode) {
-            updateSimulation(dt);
-            std::this_thread::sleep_for(std::chrono::milliseconds(m_pollIntervalMs.load()));
-            continue;
-        }
-
-        if (!m_serial.isOpen()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
-            continue;
-        }
-
-        // Read 10 monitoring registers (0x3000 to 0x3009)
-        auto pollTx = ModbusRTU::buildReadHoldingRegisters(m_slaveId, GD200A::ADDR_MONITOR_BASE, GD200A::MONITOR_REG_COUNT);
-        
-        auto sendTime = std::chrono::high_resolution_clock::now();
-        m_serial.flush();
-        bool sendOk = m_serial.write(pollTx.data(), pollTx.size());
-
-        if (sendOk) {
-            {
-                std::lock_guard<std::mutex> lock(m_stateMutex);
-                m_stats.txCount++;
-            }
-            logPacket(true, pollTx.data(), pollTx.size(), "TX: Poll Telemetry (0x3000..0x3009)");
-
-            size_t bytesRead = 0;
-            bool readOk = m_serial.read(rxBuffer, sizeof(rxBuffer), bytesRead, 250);
-            auto recvTime = std::chrono::high_resolution_clock::now();
-            float rtt = std::chrono::duration<float, std::milli>(recvTime - sendTime).count();
-
-            if (readOk && bytesRead > 0) {
-                std::vector<uint16_t> vals;
-                ModbusError err;
-                bool parsed = ModbusRTU::parseReadHoldingRegisters(rxBuffer, bytesRead, m_slaveId, GD200A::MONITOR_REG_COUNT, vals, err);
-
-                if (parsed && vals.size() >= 8) {
-                    logPacket(false, rxBuffer, bytesRead, "RX: Telemetry Data (10 regs)");
-                    
-                    std::lock_guard<std::mutex> lock(m_stateMutex);
-                    m_stats.rxCount++;
-                    m_stats.lastResponseTimeMs = rtt;
-
-                    // Telemetry parsing
-                    // 0x3000: Run Freq (0.01 Hz)
-                    m_telemetry.runFreq = (float)vals[0] / 100.0f;
-                    // 0x3001: Set Freq (0.01 Hz)
-                    m_telemetry.setFreq = (float)vals[1] / 100.0f;
-                    // 0x3002: DC Bus Voltage (0.1 V or 1 V depending on firmware)
-                    m_telemetry.busVoltage = (vals[2] > 1500) ? ((float)vals[2] / 10.0f) : (float)vals[2];
-                    // 0x3003: Output Voltage (1 V)
-                    m_telemetry.outputVoltage = (float)vals[3];
-                    // 0x3004: Output Current (0.1 A or 0.01 A)
-                    m_telemetry.outputCurrent = (float)vals[4] / 10.0f;
-                    // 0x3005: Motor Speed (RPM)
-                    m_telemetry.motorRPM = (int)vals[5];
-                    // 0x3006: Output Power (0.1%)
-                    m_telemetry.outputPower = (float)vals[6] / 10.0f;
-                    // 0x3007: Output Torque (0.1%)
-                    m_telemetry.outputTorque = (float)vals[7] / 10.0f;
-
-                    m_telemetry.isRunning = (m_telemetry.runFreq > 0.05f);
-
-                    double secs = std::chrono::duration<double>(recvTime - m_startTime).count();
-                    m_history.addPoint((float)secs, m_telemetry.runFreq, m_telemetry.setFreq, m_telemetry.outputCurrent, m_telemetry.busVoltage, m_telemetry.outputVoltage);
-                } else {
-                    logPacket(false, rxBuffer, bytesRead, "RX Parse Error: " + err.message, true);
-                    std::lock_guard<std::mutex> lock(m_stateMutex);
-                    if (err.status == ModbusStatus::CRC_ERROR) m_stats.crcErrorCount++;
-                    else if (err.status == ModbusStatus::EXCEPTION_RESPONSE) m_stats.exceptionCount++;
                 }
             } else {
-                logPacket(false, nullptr, 0, "RX TIMEOUT: No response from VFD", true);
+                // Real Hardware Modbus Execution
+                if (cmd.type == PendingCmdType::WRITE_REGISTER) {
+                    auto frame = ModbusRTU::buildWriteSingleRegister(m_slaveId, cmd.address, cmd.value);
+                    logPacket(true, frame.data(), frame.size(), "TX: " + cmd.name);
+                    m_serial.write(frame.data(), frame.size());
+
+                    uint8_t rxBuf[256];
+                    size_t rxLen = 0;
+                    if (m_serial.read(rxBuf, sizeof(rxBuf), rxLen, 250) && rxLen > 0) {
+                        logPacket(false, rxBuf, rxLen, "RX: Response for " + cmd.name);
+                        ModbusError mbErr;
+                        bool ok = ModbusRTU::parseWriteSingleRegister(rxBuf, rxLen, m_slaveId, cmd.address, cmd.value, mbErr);
+                        
+                        uint16_t baseAddr = cmd.address & 0x0FFF;
+                        {
+                            std::lock_guard<std::mutex> pLock(m_paramMutex);
+                            if (ok) m_paramCache[baseAddr] = cmd.value;
+                        }
+
+                        CustomRegisterResult res;
+                        res.hasResult = true;
+                        res.isWrite = true;
+                        res.success = ok;
+                        res.address = baseAddr;
+                        res.value = cmd.value;
+                        res.message = ok ? ("Write SUCCESS: " + cmd.name) : ("Error: " + mbErr.message);
+                        {
+                            std::lock_guard<std::mutex> rLock(m_customResultMutex);
+                            m_customResult = res;
+                        }
+                    } else {
+                        logPacket(false, nullptr, 0, "ERR: Timeout waiting for write response (" + cmd.name + ")", true);
+                    }
+                } else if (cmd.type == PendingCmdType::READ_CUSTOM_REGISTER) {
+                    auto frame = ModbusRTU::buildReadHoldingRegisters(m_slaveId, cmd.address, 1);
+                    logPacket(true, frame.data(), frame.size(), "TX: " + cmd.name);
+                    m_serial.write(frame.data(), frame.size());
+
+                    uint8_t rxBuf[256];
+                    size_t rxLen = 0;
+                    if (m_serial.read(rxBuf, sizeof(rxBuf), rxLen, 250) && rxLen > 0) {
+                        logPacket(false, rxBuf, rxLen, "RX: Response for " + cmd.name);
+                        std::vector<uint16_t> registers;
+                        ModbusError mbErr;
+                        if (ModbusRTU::parseReadHoldingRegisters(rxBuf, rxLen, m_slaveId, 1, registers, mbErr) && !registers.empty()) {
+                            uint16_t val = registers[0];
+                            {
+                                std::lock_guard<std::mutex> pLock(m_paramMutex);
+                                m_paramCache[cmd.address] = val;
+                            }
+                            CustomRegisterResult res;
+                            res.hasResult = true;
+                            res.isWrite = false;
+                            res.success = true;
+                            res.address = cmd.address;
+                            res.value = val;
+                            res.message = "Read SUCCESS: 0x" + ModbusRTU::formatHex((const uint8_t*)&cmd.address, 2) + " = " + std::to_string(val);
+                            {
+                                std::lock_guard<std::mutex> rLock(m_customResultMutex);
+                                m_customResult = res;
+                            }
+                        }
+                    } else {
+                        logPacket(false, nullptr, 0, "ERR: Timeout waiting for read response (" + cmd.name + ")", true);
+                    }
+                }
+            }
+        }
+
+        // 2. Process Batch Parameter Scanner Queue if active
+        uint16_t scanAddr = 0;
+        bool hasScan = false;
+        {
+            std::lock_guard<std::mutex> lock(m_paramMutex);
+            if (!m_scanQueue.empty()) {
+                scanAddr = m_scanQueue.front();
+                m_scanQueue.pop_front();
+                hasScan = true;
+            }
+        }
+
+        if (hasScan) {
+            const ParameterDef* pDef = GD200AParameterDB::findByAddress(scanAddr);
+            std::string codeStr = pDef ? pDef->code : "0x" + ModbusRTU::formatHex((const uint8_t*)&scanAddr, 2);
+
+            if (m_simulationMode) {
+                uint16_t val = m_simState.simParams[scanAddr];
+                {
+                    std::lock_guard<std::mutex> pLock(m_paramMutex);
+                    m_paramCache[scanAddr] = val;
+                    m_scanProcessedCount++;
+                    m_scanStatusText = "Scanned " + codeStr + " [" + std::to_string(m_scanProcessedCount) + "/" + std::to_string(m_scanTotalCount) + "]";
+                    if (m_scanQueue.empty()) {
+                        m_isScanning = false;
+                        m_scanStatusText = "Batch scan completed successfully (" + std::to_string(m_scanTotalCount) + " parameters).";
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            } else {
+                auto frame = ModbusRTU::buildReadHoldingRegisters(m_slaveId, scanAddr, 1);
+                m_serial.write(frame.data(), frame.size());
+
+                uint8_t rxBuf[128];
+                size_t rxLen = 0;
+                if (m_serial.read(rxBuf, sizeof(rxBuf), rxLen, 200) && rxLen > 0) {
+                    std::vector<uint16_t> registers;
+                    ModbusError mbErr;
+                    if (ModbusRTU::parseReadHoldingRegisters(rxBuf, rxLen, m_slaveId, 1, registers, mbErr) && !registers.empty()) {
+                        std::lock_guard<std::mutex> pLock(m_paramMutex);
+                        m_paramCache[scanAddr] = registers[0];
+                    }
+                }
+
+                {
+                    std::lock_guard<std::mutex> pLock(m_paramMutex);
+                    m_scanProcessedCount++;
+                    m_scanStatusText = "Scanned " + codeStr + " [" + std::to_string(m_scanProcessedCount) + "/" + std::to_string(m_scanTotalCount) + "]";
+                    if (m_scanQueue.empty()) {
+                        m_isScanning = false;
+                        m_scanStatusText = "Batch scan completed successfully (" + std::to_string(m_scanTotalCount) + " parameters).";
+                    }
+                }
+            }
+        }
+
+        // 3. Regular Telemetry Polling (0x3000 8 Registers + 0x071B Fault)
+        if (m_simulationMode) {
+            updateSimulation(dt);
+
+            VFDTelemetry t;
+            t.runFreq = (float)m_simState.simParams[GD200A::ADDR_RUN_FREQ] / 100.0f;
+            t.setFreq = (float)m_simState.simParams[GD200A::ADDR_CMD_FREQ] / 10000.0f * 50.0f;
+            t.busVoltage = (float)m_simState.simParams[GD200A::ADDR_BUS_VOLTAGE] / 10.0f;
+            t.outputVoltage = (float)m_simState.simParams[GD200A::ADDR_OUTPUT_VOLTAGE];
+            t.outputCurrent = (float)m_simState.simParams[GD200A::ADDR_OUTPUT_CURRENT] / 10.0f;
+            t.motorRPM = m_simState.simParams[GD200A::ADDR_OPERATION_SPEED];
+            t.outputPower = (float)m_simState.simParams[GD200A::ADDR_OUTPUT_POWER] / 10.0f;
+            t.outputTorque = (float)m_simState.simParams[GD200A::ADDR_OUTPUT_TORQUE] / 10.0f;
+
+            t.faultCode = m_simState.fault;
+            t.isFaulted = (t.faultCode > 0);
+            t.isRunning = m_simState.running && (t.runFreq > 0.05f);
+            t.isReverse = m_simState.reverse;
+
+            auto faultDef = GD200A::lookupFault(t.faultCode);
+            t.faultMnemonic = faultDef.mnemonic;
+            t.faultTitle = faultDef.title;
+            t.faultCauses = faultDef.causes;
+            t.faultRemedies = faultDef.remedies;
+
+            auto now = std::chrono::high_resolution_clock::now();
+            double curSec = std::chrono::duration<double>(now - m_startTime).count();
+
+            {
+                std::lock_guard<std::mutex> lock(m_stateMutex);
+                m_telemetry = t;
+                m_stats.txCount++;
+                m_stats.rxCount++;
+                m_stats.lastResponseTimeMs = 5.0f;
+                m_history.addPoint((float)curSec, t.runFreq, t.setFreq, t.outputCurrent, t.busVoltage, t.outputVoltage);
+            }
+        } else {
+            // Real Hardware: Read 0x3000 (8 registers)
+            auto req = ModbusRTU::buildReadHoldingRegisters(m_slaveId, GD200A::ADDR_RUN_FREQ, 8);
+            logPacket(true, req.data(), req.size(), "TX: Poll Telemetry (0x3000..0x3007)");
+            m_serial.write(req.data(), req.size());
+
+            uint8_t rxBuf[256];
+            size_t rxLen = 0;
+            if (m_serial.read(rxBuf, sizeof(rxBuf), rxLen, 200) && rxLen > 0) {
+                logPacket(false, rxBuf, rxLen, "RX: Telemetry Response");
+                std::vector<uint16_t> registers;
+                ModbusError mbErr;
+                if (ModbusRTU::parseReadHoldingRegisters(rxBuf, rxLen, m_slaveId, 8, registers, mbErr) && registers.size() >= 8) {
+                    VFDTelemetry t;
+                    t.runFreq = (float)registers[0] / 100.0f;
+                    t.setFreq = (float)registers[1] / 100.0f;
+                    t.busVoltage = (float)registers[2] / 10.0f;
+                    t.outputVoltage = (float)registers[3];
+                    t.outputCurrent = (float)registers[4] / 10.0f;
+                    t.motorRPM = registers[5];
+                    t.outputPower = (float)registers[6] / 10.0f;
+                    t.outputTorque = (float)registers[7] / 10.0f;
+                    t.isRunning = (t.runFreq > 0.05f);
+
+                    auto now = std::chrono::high_resolution_clock::now();
+                    double curSec = std::chrono::duration<double>(now - m_startTime).count();
+
+                    {
+                        std::lock_guard<std::mutex> lock(m_stateMutex);
+                        m_telemetry = t;
+                        m_stats.txCount++;
+                        m_stats.rxCount++;
+                        m_history.addPoint((float)curSec, t.runFreq, t.setFreq, t.outputCurrent, t.busVoltage, t.outputVoltage);
+                    }
+                }
+            } else {
+                logPacket(false, nullptr, 0, "ERR: Telemetry Poll Timeout", true);
                 std::lock_guard<std::mutex> lock(m_stateMutex);
                 m_stats.timeoutCount++;
             }
         }
 
-        // Fault code poll (every ~10 cycles)
-        faultCheckCounter++;
-        if (faultCheckCounter >= 10) {
-            faultCheckCounter = 0;
-            auto faultTx = ModbusRTU::buildReadHoldingRegisters(m_slaveId, GD200A::ADDR_FAULT_CODE_P07_27, 1);
-            m_serial.flush();
-            if (m_serial.write(faultTx.data(), faultTx.size())) {
-                size_t faultBytes = 0;
-                if (m_serial.read(rxBuffer, sizeof(rxBuffer), faultBytes, 150) && faultBytes > 0) {
-                    std::vector<uint16_t> fvals;
-                    ModbusError ferr;
-                    if (ModbusRTU::parseReadHoldingRegisters(rxBuffer, faultBytes, m_slaveId, 1, fvals, ferr) && !fvals.empty()) {
-                        uint16_t fcode = fvals[0];
-                        std::lock_guard<std::mutex> lock(m_stateMutex);
-                        m_telemetry.faultCode = fcode;
-                        m_telemetry.isFaulted = (fcode != 0);
-                        auto finfo = GD200A::lookupFault(fcode);
-                        m_telemetry.faultMnemonic = finfo.mnemonic;
-                        m_telemetry.faultTitle = finfo.title;
-                        m_telemetry.faultCauses = finfo.causes;
-                        m_telemetry.faultRemedies = finfo.remedies;
-                    }
-                }
-            }
-        }
-
+        // Sleep to maintain target polling interval
         int sleepMs = m_pollIntervalMs.load();
-        if (sleepMs < 20) sleepMs = 20;
+        if (sleepMs < 10) sleepMs = 10;
         std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
     }
 }

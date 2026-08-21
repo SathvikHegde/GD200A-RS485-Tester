@@ -3,6 +3,7 @@
 #include "SerialPort.h"
 #include "ModbusRTU.h"
 #include "GD200A_Defs.h"
+#include "GD200A_Parameters.h"
 
 #include <thread>
 #include <atomic>
@@ -10,8 +11,10 @@
 #include <condition_variable>
 #include <vector>
 #include <deque>
+#include <map>
 #include <chrono>
 #include <functional>
+#include <string>
 
 struct VFDTelemetry {
     float runFreq = 0.0f;       // Hz
@@ -126,8 +129,25 @@ public:
 
     // Arbitrary Register Tools
     void readCustomRegister(uint16_t address);
-    void writeCustomRegister(uint16_t address, uint16_t value);
+    void writeCustomRegister(uint16_t address, uint16_t value, bool eepromSave = true);
     bool getCustomRegisterResult(CustomRegisterResult& outResult);
+
+    // Parameter Manager & Batch Scanner Engine
+    void readParameter(uint16_t address);
+    void writeParameter(uint16_t address, uint16_t value, bool eepromSave = true);
+    void startBatchScan(const std::vector<uint16_t>& addresses);
+    void cancelBatchScan();
+    bool isScanning() const { return m_isScanning; }
+    float getScanProgress() const;
+    std::string getScanStatusText() const;
+    uint16_t getCachedParamValue(uint16_t address, bool* outFound = nullptr);
+    std::map<uint16_t, uint16_t> getAllCachedParams();
+    void clearParamCache();
+
+    // Backup & Restore System
+    bool saveBackupToFile(const std::string& filepath, std::string& errorMsg);
+    bool loadBackupFromFile(const std::string& filepath, std::vector<std::pair<uint16_t, uint16_t>>& outLoaded, std::string& outNotes, std::string& errorMsg);
+    void applyBatchRestore(const std::vector<std::pair<uint16_t, uint16_t>>& paramsToRestore, bool eepromSave = true);
 
     // Data Accessors (Thread-safe)
     VFDTelemetry getTelemetry();
@@ -150,13 +170,16 @@ private:
     enum class PendingCmdType {
         NONE,
         WRITE_REGISTER,
-        READ_CUSTOM_REGISTER
+        READ_CUSTOM_REGISTER,
+        BATCH_SCAN_READ,
+        BATCH_RESTORE_WRITE
     };
 
     struct PendingCommand {
         PendingCmdType type = PendingCmdType::NONE;
         uint16_t address = 0;
         uint16_t value = 0;
+        bool eeprom = true;
         std::string name;
     };
 
@@ -177,6 +200,15 @@ private:
     std::mutex m_customResultMutex;
     CustomRegisterResult m_customResult;
 
+    // Parameter cache & Scanner state
+    std::mutex m_paramMutex;
+    std::map<uint16_t, uint16_t> m_paramCache;
+    std::deque<uint16_t> m_scanQueue;
+    size_t m_scanTotalCount = 0;
+    size_t m_scanProcessedCount = 0;
+    std::atomic<bool> m_isScanning{ false };
+    std::string m_scanStatusText;
+
     // Simulation internal state
     struct SimState {
         float targetFreq = 0.0f;
@@ -186,6 +218,7 @@ private:
         bool running = false;
         bool reverse = false;
         uint16_t fault = 0;
+        std::map<uint16_t, uint16_t> simParams;
     } m_simState;
 
     std::chrono::high_resolution_clock::time_point m_startTime;

@@ -48,6 +48,12 @@ void AppUI::init() {
     ImGui::GetIO().FontGlobalScale = m_appliedScale;
     Theme::applyTheme(m_settings.themeIdx, m_appliedScale);
     refreshPorts();
+
+    // Prepopulate staged edit values with defaults from DB
+    const auto& params = GD200AParameterDB::getAllParameters();
+    for (const auto& p : params) {
+        m_paramEditValues[p.address] = p.defaultVal;
+    }
 }
 
 void AppUI::refreshPorts() {
@@ -119,6 +125,10 @@ void AppUI::render() {
             renderDashboardTab();
             ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem("  Parameter Manager (P00-P14)  ")) {
+            renderParameterManagerTab();
+            ImGui::EndTabItem();
+        }
         if (ImGui::BeginTabItem("  Waveform Scope  ")) {
             renderWaveformTab();
             ImGui::EndTabItem();
@@ -146,6 +156,8 @@ void AppUI::render() {
     if (m_showScannerModal) renderRegisterScannerModal();
     if (m_showManualModal) renderManualCheatSheetModal();
     if (m_showAboutModal) renderAboutModal();
+    if (m_showBackupModal) renderBackupModal();
+    if (m_showRestoreModal) renderRestoreModal();
 }
 
 void AppUI::renderMainMenuBar() {
@@ -166,6 +178,13 @@ void AppUI::renderMainMenuBar() {
                 }
             }
             ImGui::MenuItem("Auto-Connect on Startup", nullptr, &m_settings.autoReconnect);
+            ImGui::Separator();
+            if (ImGui::MenuItem("Backup Parameters to JSON...")) {
+                m_showBackupModal = true;
+            }
+            if (ImGui::MenuItem("Restore Parameters from JSON...")) {
+                m_showRestoreModal = true;
+            }
             ImGui::Separator();
             if (ImGui::MenuItem("Export Packet Log to CSV...")) {
                 auto logs = m_controller.getPacketLogs(1000);
@@ -219,6 +238,9 @@ void AppUI::renderMainMenuBar() {
         }
 
         if (ImGui::BeginMenu("Tools")) {
+            if (ImGui::MenuItem("Backup Parameters to JSON...")) m_showBackupModal = true;
+            if (ImGui::MenuItem("Restore Parameters from File...")) m_showRestoreModal = true;
+            ImGui::Separator();
             if (ImGui::MenuItem("RS485 Wiring & Pinout Guide...")) m_showWiringModal = true;
             if (ImGui::MenuItem("Batch Register Scanner...")) m_showScannerModal = true;
             if (ImGui::MenuItem("Settings Configuration...")) m_showSettingsModal = true;
@@ -661,6 +683,340 @@ void AppUI::renderDashboardTab() {
     }
 }
 
+// -------------------------------------------------------------
+// PARAMETER MANAGER (P00 - P14) TAB
+// -------------------------------------------------------------
+
+void AppUI::renderParameterManagerTab() {
+    float fontH = ImGui::GetFontSize();
+    const auto& allParams = GD200AParameterDB::getAllParameters();
+    auto groupNames = GD200AParameterDB::getGroupNames();
+
+    // 1. Top Action Toolbar
+    if (m_fontBold) ImGui::PushFont(m_fontBold);
+    ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "GD200A PARAMETER EXPLORER & FLASH EEPROM MANAGER");
+    if (m_fontBold) ImGui::PopFont();
+    ImGui::Spacing();
+
+    // Group Filter Selector
+    ImGui::PushItemWidth(fontH * 14.0f);
+    if (ImGui::BeginCombo("##ParamGroupCombo", groupNames[m_selectedParamGroupIdx].c_str())) {
+        for (int i = 0; i < (int)groupNames.size(); ++i) {
+            bool isSel = (m_selectedParamGroupIdx == i);
+            if (ImGui::Selectable(groupNames[i].c_str(), isSel)) {
+                m_selectedParamGroupIdx = i;
+            }
+            if (isSel) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::PopItemWidth();
+
+    ImGui::SameLine();
+    // Search Box
+    ImGui::PushItemWidth(fontH * 10.0f);
+    ImGui::InputTextWithHint("##ParamSearch", "Search parameters...", m_paramSearchText, sizeof(m_paramSearchText));
+    ImGui::PopItemWidth();
+
+    ImGui::SameLine();
+    // Action: Read Current Group
+    if (ImGui::Button(" ⚡ Read Group ")) {
+        std::vector<uint16_t> addrsToScan;
+        for (const auto& p : allParams) {
+            if (m_selectedParamGroupIdx == 0 || groupNames[m_selectedParamGroupIdx].find(p.groupName) != std::string::npos) {
+                addrsToScan.push_back(p.address);
+            }
+        }
+        m_controller.startBatchScan(addrsToScan);
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Scan and read all parameters in the currently selected group over RS485");
+
+    ImGui::SameLine();
+    // Action: Read All Parameters
+    if (ImGui::Button(" ⚡ Read All (Full Scan) ")) {
+        std::vector<uint16_t> addrsToScan;
+        for (const auto& p : allParams) {
+            addrsToScan.push_back(p.address);
+        }
+        m_controller.startBatchScan(addrsToScan);
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Comprehensive full scan of all GD200A functional parameters");
+
+    ImGui::SameLine();
+    if (m_controller.isScanning()) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.7f, 0.2f, 0.2f, 1.0f));
+        if (ImGui::Button(" ⏹ Cancel Scan ")) {
+            m_controller.cancelBatchScan();
+        }
+        ImGui::PopStyleColor();
+    } else {
+        // Backup / Restore buttons
+        if (ImGui::Button(" 💾 Backup... ")) {
+            m_showBackupModal = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(" 📂 Restore... ")) {
+            m_showRestoreModal = true;
+        }
+    }
+
+    // Live Progress Bar when scanning
+    if (m_controller.isScanning()) {
+        ImGui::Spacing();
+        float progress = m_controller.getScanProgress();
+        char overlay[128];
+        snprintf(overlay, sizeof(overlay), "%.0f%% - %s", progress * 100.0f, m_controller.getScanStatusText().c_str());
+        ImGui::ProgressBar(progress, ImVec2(-1, fontH * 1.5f), overlay);
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // 2. Two-Pane Split Layout (Left: Table 68%, Right: Detail Inspector 32%)
+    if (ImGui::BeginTable("ParamManagerSplit", 2, ImGuiTableFlags_None)) {
+        ImGui::TableSetupColumn("ParamTableCol", ImGuiTableColumnFlags_WidthStretch, 0.66f);
+        ImGui::TableSetupColumn("InspectorCol", ImGuiTableColumnFlags_WidthStretch, 0.34f);
+        ImGui::TableNextRow();
+
+        // -------------------------------------------------------------
+        // LEFT PANE: PARAMETERS TABLE
+        // -------------------------------------------------------------
+        ImGui::TableNextColumn();
+
+        std::string searchLower = m_paramSearchText;
+        std::transform(searchLower.begin(), searchLower.end(), searchLower.begin(), [](unsigned char c) { return (char)::tolower(c); });
+
+        if (ImGui::BeginTable("ParamsTable", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, -1))) {
+            ImGui::TableSetupColumn("Code", ImGuiTableColumnFlags_WidthFixed, fontH * 4.8f);
+            ImGui::TableSetupColumn("Addr", ImGuiTableColumnFlags_WidthFixed, fontH * 4.4f);
+            ImGui::TableSetupColumn("Parameter Name", ImGuiTableColumnFlags_WidthStretch, 0.35f);
+            ImGui::TableSetupColumn("VFD Value", ImGuiTableColumnFlags_WidthStretch, 0.25f);
+            ImGui::TableSetupColumn("Edit / Set", ImGuiTableColumnFlags_WidthStretch, 0.30f);
+            ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, fontH * 8.5f);
+            ImGui::TableHeadersRow();
+
+            for (const auto& p : allParams) {
+                // Group filtering
+                if (m_selectedParamGroupIdx > 0 && groupNames[m_selectedParamGroupIdx].find(p.groupName) == std::string::npos) {
+                    continue;
+                }
+
+                // Search filtering
+                if (!searchLower.empty()) {
+                    std::string codeLow = p.code;
+                    std::string nameLow = p.name;
+                    std::transform(codeLow.begin(), codeLow.end(), codeLow.begin(), [](unsigned char c) { return (char)::tolower(c); });
+                    std::transform(nameLow.begin(), nameLow.end(), nameLow.begin(), [](unsigned char c) { return (char)::tolower(c); });
+                    if (codeLow.find(searchLower) == std::string::npos && nameLow.find(searchLower) == std::string::npos) {
+                        continue;
+                    }
+                }
+
+                bool isRead = false;
+                uint16_t rawVal = m_controller.getCachedParamValue(p.address, &isRead);
+                bool isSelected = (m_selectedParamAddr == p.address);
+
+                ImGui::TableNextRow();
+
+                // Column 1: Code
+                ImGui::TableNextColumn();
+                if (ImGui::Selectable(p.code.c_str(), isSelected, ImGuiSelectableFlags_SpanAllColumns)) {
+                    m_selectedParamAddr = p.address;
+                    if (isRead) {
+                        m_paramEditValues[p.address] = (float)rawVal * p.scale;
+                    }
+                }
+
+                // Column 2: Address
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("0x%04X", p.address);
+
+                // Column 3: Name
+                ImGui::TableNextColumn();
+                ImGui::Text("%s", p.name.c_str());
+
+                // Column 4: Current VFD Value
+                ImGui::TableNextColumn();
+                if (isRead) {
+                    ImGui::TextColored(Theme::COLOR_GREEN_RUN, "%s", p.formatValue(rawVal).c_str());
+                } else {
+                    ImGui::TextDisabled("Unread");
+                }
+
+                // Column 5: Edit / Set Widget
+                ImGui::TableNextColumn();
+                if (p.isReadOnly) {
+                    ImGui::TextDisabled("[Read Only]");
+                } else if (!p.options.empty()) {
+                    // Enum combo box
+                    int curOptVal = (int)m_paramEditValues[p.address];
+                    const char* preview = "Select...";
+                    for (const auto& opt : p.options) {
+                        if (opt.value == curOptVal) { preview = opt.label.c_str(); break; }
+                    }
+                    std::string comboId = "##Combo_" + p.code;
+                    ImGui::PushItemWidth(-1);
+                    if (ImGui::BeginCombo(comboId.c_str(), preview)) {
+                        for (const auto& opt : p.options) {
+                            bool isOptSel = (opt.value == curOptVal);
+                            if (ImGui::Selectable(opt.label.c_str(), isOptSel)) {
+                                m_paramEditValues[p.address] = (float)opt.value;
+                            }
+                            if (isOptSel) ImGui::SetItemDefaultFocus();
+                        }
+                        ImGui::EndCombo();
+                    }
+                    ImGui::PopItemWidth();
+                } else {
+                    // Numeric input box
+                    std::string inputId = "##Input_" + p.code;
+                    ImGui::PushItemWidth(-1);
+                    float curVal = m_paramEditValues[p.address];
+                    if (ImGui::InputFloat(inputId.c_str(), &curVal, p.scale, p.scale * 10.0f, (p.decimals == 2) ? "%.2f" : ((p.decimals == 1) ? "%.1f" : "%.0f"))) {
+                        if (curVal < p.minVal) curVal = p.minVal;
+                        if (curVal > p.maxVal) curVal = p.maxVal;
+                        m_paramEditValues[p.address] = curVal;
+                    }
+                    ImGui::PopItemWidth();
+                }
+
+                // Column 6: Actions (Write EEPROM / Read)
+                ImGui::TableNextColumn();
+                std::string readBtnId = "R##" + p.code;
+                if (ImGui::SmallButton(readBtnId.c_str())) {
+                    m_controller.readParameter(p.address);
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Read this single parameter from VFD");
+
+                if (!p.isReadOnly) {
+                    ImGui::SameLine();
+                    std::string writeBtnId = "Write##" + p.code;
+                    if (ImGui::SmallButton(writeBtnId.c_str())) {
+                        uint16_t toWrite = p.toRawValue(m_paramEditValues[p.address]);
+                        m_controller.writeParameter(p.address, toWrite, true);
+                    }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Write and save to permanent EEPROM Flash");
+                }
+            }
+            ImGui::EndTable();
+        }
+
+        // -------------------------------------------------------------
+        // RIGHT PANE: PARAMETER DETAIL INSPECTOR
+        // -------------------------------------------------------------
+        ImGui::TableNextColumn();
+
+        const ParameterDef* selDef = GD200AParameterDB::findByAddress(m_selectedParamAddr);
+        if (!selDef) selDef = &allParams[0];
+
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.10f, 0.13f, 0.18f, 0.95f));
+        ImGui::BeginChild("ParamInspectorPanel", ImVec2(0, -1), true);
+
+        // Header
+        if (m_fontBold) ImGui::PushFont(m_fontBold);
+        ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "%s: %s", selDef->code.c_str(), selDef->name.c_str());
+        if (m_fontBold) ImGui::PopFont();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        // Address & Range Metrics
+        ImGui::TextDisabled("Modbus Register:");
+        ImGui::SameLine();
+        ImGui::Text("0x%04X (%u Decimal)", selDef->address, selDef->address);
+
+        ImGui::TextDisabled("Setting Range:");
+        ImGui::SameLine();
+        if (selDef->options.empty()) {
+            ImGui::Text("%.2f to %.2f %s", selDef->minVal, selDef->maxVal, selDef->unit.c_str());
+        } else {
+            ImGui::Text("0 to %d (Enumerated)", (int)selDef->options.size() - 1);
+        }
+
+        ImGui::TextDisabled("Factory Default:");
+        ImGui::SameLine();
+        ImGui::TextColored(Theme::COLOR_AMBER_STOP, "%s", selDef->formatValue(selDef->toRawValue(selDef->defaultVal)).c_str());
+
+        bool isRead = false;
+        uint16_t currentRaw = m_controller.getCachedParamValue(selDef->address, &isRead);
+        ImGui::TextDisabled("Current VFD Value:");
+        ImGui::SameLine();
+        if (isRead) {
+            ImGui::TextColored(Theme::COLOR_GREEN_RUN, "%s (Raw: 0x%04X / %u)", selDef->formatValue(currentRaw).c_str(), currentRaw, currentRaw);
+        } else {
+            ImGui::TextDisabled("Not Read Yet");
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        // Operational Description
+        if (m_fontBold) ImGui::PushFont(m_fontBold);
+        ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "Operational Details & Function:");
+        if (m_fontBold) ImGui::PopFont();
+        ImGui::Spacing();
+
+        ImGui::TextWrapped("%s", selDef->description.c_str());
+
+        // Option Breakdown Table for enumerated parameters
+        if (!selDef->options.empty()) {
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            if (m_fontBold) ImGui::PushFont(m_fontBold);
+            ImGui::TextColored(Theme::COLOR_AMBER_STOP, "Valid Setting Choices:");
+            if (m_fontBold) ImGui::PopFont();
+            ImGui::Spacing();
+
+            if (ImGui::BeginTable("OptionDetailsTable", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+                ImGui::TableSetupColumn("Val", ImGuiTableColumnFlags_WidthFixed, fontH * 2.5f);
+                ImGui::TableSetupColumn("Option Label", ImGuiTableColumnFlags_WidthFixed, fontH * 8.5f);
+                ImGui::TableSetupColumn("Description / Function", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableHeadersRow();
+
+                for (const auto& opt : selDef->options) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%d", opt.value);
+                    ImGui::TableNextColumn();
+                    ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "%s", opt.label.c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::TextWrapped("%s", opt.description.c_str());
+                }
+                ImGui::EndTable();
+            }
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        // Quick Action Buttons
+        if (!selDef->isReadOnly) {
+            if (ImGui::Button(" 💾 Save to EEPROM (Permanent) ")) {
+                uint16_t toWrite = selDef->toRawValue(m_paramEditValues[selDef->address]);
+                m_controller.writeParameter(selDef->address, toWrite, true);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(" ⚡ Test in RAM (Temporary) ")) {
+                uint16_t toWrite = selDef->toRawValue(m_paramEditValues[selDef->address]);
+                m_controller.writeParameter(selDef->address, toWrite, false);
+            }
+            ImGui::Spacing();
+            if (ImGui::Button(" Reset to Factory Default ")) {
+                m_paramEditValues[selDef->address] = selDef->defaultVal;
+            }
+        }
+
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+
+        ImGui::EndTable();
+    }
+}
+
 void AppUI::renderWaveformTab() {
     RollingHistory history;
     m_controller.getHistory(history);
@@ -937,7 +1293,106 @@ void AppUI::renderCustomRegisterTab() {
 }
 
 // -------------------------------------------------------------
-// MODALS & CONFIGURATION DIALOGS
+// BACKUP & RESTORE MODALS
+// -------------------------------------------------------------
+
+void AppUI::renderBackupModal() {
+    float fontH = ImGui::GetFontSize();
+    ImGui::SetNextWindowSize(ImVec2(fontH * 32.0f, fontH * 16.0f), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Backup Parameters to File 💾", &m_showBackupModal)) {
+        if (m_fontBold) ImGui::PushFont(m_fontBold);
+        ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "Export GD200A Parameter Snapshot to JSON");
+        if (m_fontBold) ImGui::PopFont();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        ImGui::Text("File Destination Path:");
+        ImGui::PushItemWidth(-1);
+        ImGui::InputText("##BackupFilePath", m_backupFilePath, sizeof(m_backupFilePath));
+        ImGui::PopItemWidth();
+
+        ImGui::Spacing();
+        auto cache = m_controller.getAllCachedParams();
+        ImGui::TextDisabled("Currently cached parameters in memory: %zu", cache.size());
+        if (cache.empty()) {
+            ImGui::TextColored(Theme::COLOR_AMBER_STOP, "Notice: Perform a parameter scan before saving.");
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        if (ImGui::Button(" Save Backup JSON ", ImVec2(140.0f, 0))) {
+            std::string err;
+            if (m_controller.saveBackupToFile(m_backupFilePath, err)) {
+                m_paramStatusMsg = "Backup saved successfully to " + std::string(m_backupFilePath);
+                m_showBackupModal = false;
+            } else {
+                m_paramStatusMsg = "Error: " + err;
+            }
+        }
+
+        ImGui::SameLine();
+        if (ImGui::Button(" Cancel ")) {
+            m_showBackupModal = false;
+        }
+
+        if (!m_paramStatusMsg.empty()) {
+            ImGui::Spacing();
+            ImGui::TextColored(Theme::COLOR_GREEN_RUN, "%s", m_paramStatusMsg.c_str());
+        }
+    }
+    ImGui::End();
+}
+
+void AppUI::renderRestoreModal() {
+    float fontH = ImGui::GetFontSize();
+    ImGui::SetNextWindowSize(ImVec2(fontH * 36.0f, fontH * 22.0f), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Restore Parameters from File 📂", &m_showRestoreModal)) {
+        if (m_fontBold) ImGui::PushFont(m_fontBold);
+        ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "Upload & Flash Saved Profile into GD200A");
+        if (m_fontBold) ImGui::PopFont();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        ImGui::Text("Source Backup File Path:");
+        ImGui::PushItemWidth(-1);
+        ImGui::InputText("##RestoreFilePath", m_restoreFilePath, sizeof(m_restoreFilePath));
+        ImGui::PopItemWidth();
+
+        ImGui::Spacing();
+        if (ImGui::Button(" Load & Verify File ")) {
+            m_restoreErrorMsg.clear();
+            m_controller.loadBackupFromFile(m_restoreFilePath, m_loadedRestoreParams, m_restoreStatusNotes, m_restoreErrorMsg);
+        }
+
+        if (!m_restoreErrorMsg.empty()) {
+            ImGui::TextColored(Theme::COLOR_RED_ESTOP, "%s", m_restoreErrorMsg.c_str());
+        } else if (!m_loadedRestoreParams.empty()) {
+            ImGui::TextColored(Theme::COLOR_GREEN_RUN, "%s", m_restoreStatusNotes.c_str());
+
+            ImGui::Spacing();
+            ImGui::Checkbox("Permanent Save to EEPROM (Retained after Power-Off)", &m_restoreEeprom);
+
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.55f, 0.35f, 1.0f));
+            if (ImGui::Button(" ⚡ Flash All Loaded Parameters to VFD ", ImVec2(-1, fontH * 2.2f))) {
+                m_controller.applyBatchRestore(m_loadedRestoreParams, m_restoreEeprom);
+                m_showRestoreModal = false;
+            }
+            ImGui::PopStyleColor();
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        if (ImGui::Button(" Close ")) m_showRestoreModal = false;
+    }
+    ImGui::End();
+}
+
+// -------------------------------------------------------------
+// OTHER MODALS & CONFIGURATION DIALOGS
 // -------------------------------------------------------------
 
 void AppUI::renderSettingsModal() {
@@ -1231,7 +1686,7 @@ void AppUI::renderAboutModal() {
         if (m_fontBold) ImGui::PushFont(m_fontBold);
         ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "INVT Goodrive200A (GD200A) RS485 Tester");
         if (m_fontBold) ImGui::PopFont();
-        ImGui::TextDisabled("Version 1.3.2 (Clean Layout)");
+        ImGui::TextDisabled("Version 1.4.0 (Parameter Flash Manager)");
         ImGui::Separator();
         ImGui::Spacing();
 

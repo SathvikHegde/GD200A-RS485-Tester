@@ -3,9 +3,11 @@
 #include "imgui.h"
 #include "VFDController.h"
 #include "Theme.h"
+#include "GD200A_Parameters.h"
 #include <string>
 #include <vector>
 #include <utility>
+#include <map>
 
 struct AppSettings {
     float uiScale = 1.25f;              // Real-time continuous font & UI scaling (0.75x to 2.50x)
@@ -35,6 +37,7 @@ private:
     void renderMainMenuBar();
     void renderHeaderBar();
     void renderDashboardTab();
+    void renderParameterManagerTab();
     void renderWaveformTab();
     void renderDiagnosticsTab();
     void renderPacketSnifferTab();
@@ -46,6 +49,8 @@ private:
     void renderRegisterScannerModal();
     void renderManualCheatSheetModal();
     void renderAboutModal();
+    void renderBackupModal();
+    void renderRestoreModal();
 
     void handleShortcuts();
     void renderStatusBadge(const VFDTelemetry& telemetry);
@@ -96,6 +101,23 @@ private:
     bool m_filterErrorsOnly = false;
     bool m_autoScrollLogs = true;
     char m_packetSearch[64] = "";
+
+    // Parameter Manager UI State
+    int m_selectedParamGroupIdx = 0; // 0 = All Groups
+    char m_paramSearchText[64] = "";
+    uint16_t m_selectedParamAddr = 0x0001; // Currently inspected parameter
+    std::map<uint16_t, float> m_paramEditValues; // UI staged edit inputs
+    std::string m_paramStatusMsg;
+
+    // Backup & Restore State
+    bool m_showBackupModal = false;
+    bool m_showRestoreModal = false;
+    char m_backupFilePath[256] = "GD200A_Backup_Profile.json";
+    char m_restoreFilePath[256] = "GD200A_Backup_Profile.json";
+    std::vector<std::pair<uint16_t, uint16_t>> m_loadedRestoreParams;
+    std::string m_restoreStatusNotes;
+    std::string m_restoreErrorMsg;
+    bool m_restoreEeprom = true;
 
     // Modals Visibility
     bool m_showSettingsModal = false;

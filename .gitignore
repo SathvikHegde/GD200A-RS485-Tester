@@ -1,0 +1,27 @@
+# Build directories
+build/
+bin/
+out/
+_deps/
+
+# Visual Studio & IDE files
+.vs/
+*.user
+*.suo
+*.db
+*.opendb
+*.VC.db
+.vscode/
+.idea/
+imgui.ini
+
+# Intermediate files
+*.obj
+*.ilk
+*.pdb
+*.tlog
+*.idb
+*.manifest.res
+*.lastbuildstate
+*.log
+*.tmp

@@ -130,20 +130,20 @@ void AppUI::renderHeaderBar() {
 
     ImGui::SameLine();
     // Baud Dropdown
-    ImGui::PushItemWidth(90.0f);
+    ImGui::PushItemWidth(85.0f);
     if (ImGui::Combo("##BaudCombo", &m_selectedBaudIdx, BAUD_NAMES, IM_ARRAYSIZE(BAUD_NAMES))) {
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Baud Rate (GD200A Default: 9600 or 19200)");
 
     ImGui::SameLine();
     // Parity Dropdown
-    ImGui::PushItemWidth(110.0f);
+    ImGui::PushItemWidth(105.0f);
     ImGui::Combo("##ParityCombo", &m_selectedParityIdx, PARITY_NAMES, IM_ARRAYSIZE(PARITY_NAMES));
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Parity Setting (P14.02 on drive)");
 
     ImGui::SameLine();
     // Slave ID
-    ImGui::PushItemWidth(50.0f);
+    ImGui::PushItemWidth(45.0f);
     ImGui::InputInt("##SlaveId", &m_slaveId, 0, 0);
     if (m_slaveId < 1) m_slaveId = 1;
     if (m_slaveId > 247) m_slaveId = 247;
@@ -154,16 +154,22 @@ void AppUI::renderHeaderBar() {
     if (!connected) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.00f, 0.55f, 0.35f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.00f, 0.75f, 0.45f, 1.0f));
-        if (ImGui::Button(" Connect ", ImVec2(100.0f, 0.0f))) {
+        if (ImGui::Button(" Connect ", ImVec2(95.0f, 0.0f))) {
             SerialConfig cfg;
             cfg.portName = m_availablePorts.empty() ? "COM1" : m_availablePorts[m_selectedPortIdx];
             cfg.baudRate = BAUD_RATES[m_selectedBaudIdx];
             cfg.parity = m_selectedParityIdx;
             cfg.stopBits = (m_selectedStopBitsIdx == 1) ? 2 : 1;
             cfg.rtsToggle = m_rtsToggle;
-            cfg.timeoutMs = 250;
+            cfg.timeoutMs = 300;
+            cfg.adapterMode = (m_selectedAdapterModeIdx == 1) ? AdapterMode::CD4069_AUTO_TTL : AdapterMode::STANDARD_RS485;
+            cfg.preTxDelayMs = m_cd4069PreTxMs;
+            cfg.postTxDelayMs = m_cd4069PostTxMs;
 
+            m_controller.setAdapterMode(cfg.adapterMode);
+            m_controller.setCD4069Timings(m_cd4069PreTxMs, m_cd4069PostTxMs);
             m_controller.setSimulationMode(m_simulationMode);
+
             if (!m_controller.connect(cfg, (uint8_t)m_slaveId)) {
                 m_connectionStatusMsg = "Connection failed!";
             } else {
@@ -174,7 +180,7 @@ void AppUI::renderHeaderBar() {
     } else {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.70f, 0.15f, 0.15f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.20f, 0.20f, 1.0f));
-        if (ImGui::Button(" Disconnect ", ImVec2(100.0f, 0.0f))) {
+        if (ImGui::Button(" Disconnect ", ImVec2(95.0f, 0.0f))) {
             m_controller.disconnect();
             m_connectionStatusMsg = "Disconnected";
         }
@@ -189,6 +195,47 @@ void AppUI::renderHeaderBar() {
 
     ImGui::PopItemWidth();
     ImGui::Columns(1);
+
+    // Second Sub-Header Bar: Adapter Hardware Mode Selection
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.10f, 0.13f, 0.17f, 0.85f));
+    ImGui::BeginChild("AdapterModeBar", ImVec2(0, 36.0f), true, ImGuiWindowFlags_NoScrollbar);
+    
+    ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "Adapter Mode:");
+    ImGui::SameLine();
+
+    bool isStandard = (m_selectedAdapterModeIdx == 0);
+    if (ImGui::RadioButton("Direct USB-to-RS485 Dongle (Auto-Transceiver)", isStandard)) {
+        m_selectedAdapterModeIdx = 0;
+        m_controller.setAdapterMode(AdapterMode::STANDARD_RS485);
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("For direct USB-RS485 converters (CH340/FT232 with automatic hardware direction control).");
+
+    ImGui::SameLine();
+    ImGui::Spacing();
+    ImGui::SameLine();
+
+    bool isCD4069 = (m_selectedAdapterModeIdx == 1);
+    if (ImGui::RadioButton("4-Pin MAX485 + CD4069 / TTL Module (RC Turnaround Mode)", isCD4069)) {
+        m_selectedAdapterModeIdx = 1;
+        m_controller.setAdapterMode(AdapterMode::CD4069_AUTO_TTL);
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Special mode for 4-pin MAX485+CD4069 auto-direction boards. Enables RC settling delay and sliding frame alignment to fix read drops.");
+
+    if (m_selectedAdapterModeIdx == 1) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("| Post-TX Settle:");
+        ImGui::SameLine();
+        ImGui::PushItemWidth(70.0f);
+        if (ImGui::SliderInt("##PostTxDelay", &m_cd4069PostTxMs, 4, 30, "%d ms")) {
+            m_controller.setCD4069Timings(m_cd4069PreTxMs, m_cd4069PostTxMs);
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Turnaround delay in ms for the CD4069 RC capacitor to discharge and switch DE->RE before reading VFD response.");
+        ImGui::PopItemWidth();
+    }
+
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
 }
 
 void AppUI::renderStatusBadge(const VFDTelemetry& telemetry) {
@@ -567,6 +614,29 @@ void AppUI::renderDiagnosticsTab() {
         }
         ImGui::EndTable();
     }
+
+    // CD4069 / TTL Hardware Guide & NodeMCU Integration Section
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+    ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "4-Pin MAX485 + CD4069 Module Hardware Guide & NodeMCU Tips:");
+    
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.12f, 0.15f, 0.20f, 0.85f));
+    ImGui::BeginChild("CD4069GuidePanel", ImVec2(0, 165.0f), true);
+    ImGui::BulletText("Why Read Fails on standard Serial:");
+    ImGui::Indent();
+    ImGui::TextDisabled("The CD4069 CMOS inverter module uses an RC monostable timing circuit to hold DE HIGH during TX.\nWhen sending stops, the capacitor takes ~8-15ms to discharge before /RE flips LOW (Receive mode).\nIf the master reads too early or if TX is not pulled HIGH when idle, the MAX485 receiver stays muted.");
+    ImGui::Unindent();
+    ImGui::Spacing();
+
+    ImGui::BulletText("Tips to make NodeMCU (ESP8266) read successfully with this module:");
+    ImGui::Indent();
+    ImGui::TextColored(Theme::COLOR_AMBER_STOP, "1. Add a 4.7k - 10k Ohm pull-up resistor between NodeMCU TX and 3.3V.");
+    ImGui::TextColored(Theme::COLOR_AMBER_STOP, "2. In Arduino code, call pinMode(TX_PIN, OUTPUT); digitalWrite(TX_PIN, HIGH); when idle.");
+    ImGui::TextColored(Theme::COLOR_AMBER_STOP, "3. Add delay(10); after mySerial.flush() before waiting for incoming response bytes.");
+    ImGui::Unindent();
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
 }
 
 void AppUI::renderPacketSnifferTab() {

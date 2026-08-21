@@ -376,17 +376,36 @@ void VFDController::workerThreadFunc() {
                 logPacket(true, txFrame.data(), txFrame.size(), "TX: " + cmd.name);
 
                 m_serial.flush();
+                if (m_adapterMode == AdapterMode::CD4069_AUTO_TTL && m_preTxDelayMs > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(m_preTxDelayMs.load()));
+                }
+
                 m_serial.write(txFrame.data(), txFrame.size());
                 {
                     std::lock_guard<std::mutex> lock(m_stateMutex);
                     m_stats.txCount++;
                 }
 
+                if (m_adapterMode == AdapterMode::CD4069_AUTO_TTL && m_postTxDelayMs > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(m_postTxDelayMs.load()));
+                }
+
                 size_t bytesRead = 0;
-                bool readOk = m_serial.read(rxBuffer, sizeof(rxBuffer), bytesRead, 250);
+                bool readOk = m_serial.read(rxBuffer, sizeof(rxBuffer), bytesRead, 300);
                 if (readOk && bytesRead > 0) {
                     ModbusError err;
-                    bool parsed = ModbusRTU::parseWriteSingleRegister(rxBuffer, bytesRead, m_slaveId, cmd.address, cmd.value, err);
+                    bool parsed = false;
+
+                    // Sliding search for valid echo frame (in case of CD4069 leading noise byte)
+                    for (size_t offset = 0; offset + 8 <= bytesRead; ++offset) {
+                        if (rxBuffer[offset] == m_slaveId && (rxBuffer[offset+1] == 0x06 || (rxBuffer[offset+1] & 0x80))) {
+                            if (ModbusRTU::parseWriteSingleRegister(rxBuffer + offset, bytesRead - offset, m_slaveId, cmd.address, cmd.value, err)) {
+                                parsed = true;
+                                break;
+                            }
+                        }
+                    }
+
                     logPacket(false, rxBuffer, bytesRead, parsed ? "RX: Write ACK (" + cmd.name + ")" : "RX ERROR: " + err.message, !parsed);
 
                     CustomRegisterResult res;
@@ -410,18 +429,37 @@ void VFDController::workerThreadFunc() {
                 logPacket(true, txFrame.data(), txFrame.size(), "TX: Read Reg 0x" + ModbusRTU::formatHex((uint8_t*)&cmd.address, 2));
 
                 m_serial.flush();
+                if (m_adapterMode == AdapterMode::CD4069_AUTO_TTL && m_preTxDelayMs > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(m_preTxDelayMs.load()));
+                }
+
                 m_serial.write(txFrame.data(), txFrame.size());
                 {
                     std::lock_guard<std::mutex> lock(m_stateMutex);
                     m_stats.txCount++;
                 }
 
+                if (m_adapterMode == AdapterMode::CD4069_AUTO_TTL && m_postTxDelayMs > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(m_postTxDelayMs.load()));
+                }
+
                 size_t bytesRead = 0;
-                bool readOk = m_serial.read(rxBuffer, sizeof(rxBuffer), bytesRead, 250);
+                bool readOk = m_serial.read(rxBuffer, sizeof(rxBuffer), bytesRead, 300);
                 if (readOk && bytesRead > 0) {
                     std::vector<uint16_t> vals;
                     ModbusError err;
-                    bool parsed = ModbusRTU::parseReadHoldingRegisters(rxBuffer, bytesRead, m_slaveId, 1, vals, err);
+                    bool parsed = false;
+
+                    // Sliding search for valid frame
+                    for (size_t offset = 0; offset + 5 <= bytesRead; ++offset) {
+                        if (rxBuffer[offset] == m_slaveId && (rxBuffer[offset+1] == 0x03 || (rxBuffer[offset+1] & 0x80))) {
+                            if (ModbusRTU::parseReadHoldingRegisters(rxBuffer + offset, bytesRead - offset, m_slaveId, 1, vals, err)) {
+                                parsed = true;
+                                break;
+                            }
+                        }
+                    }
+
                     logPacket(false, rxBuffer, bytesRead, parsed ? "RX: Custom Reg OK" : "RX ERROR: " + err.message, !parsed);
 
                     CustomRegisterResult res;
@@ -462,6 +500,10 @@ void VFDController::workerThreadFunc() {
         
         auto sendTime = std::chrono::high_resolution_clock::now();
         m_serial.flush();
+        if (m_adapterMode == AdapterMode::CD4069_AUTO_TTL && m_preTxDelayMs > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(m_preTxDelayMs.load()));
+        }
+
         bool sendOk = m_serial.write(pollTx.data(), pollTx.size());
 
         if (sendOk) {
@@ -471,15 +513,29 @@ void VFDController::workerThreadFunc() {
             }
             logPacket(true, pollTx.data(), pollTx.size(), "TX: Poll Telemetry (0x3000..0x3009)");
 
+            if (m_adapterMode == AdapterMode::CD4069_AUTO_TTL && m_postTxDelayMs > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(m_postTxDelayMs.load()));
+            }
+
             size_t bytesRead = 0;
-            bool readOk = m_serial.read(rxBuffer, sizeof(rxBuffer), bytesRead, 250);
+            bool readOk = m_serial.read(rxBuffer, sizeof(rxBuffer), bytesRead, 300);
             auto recvTime = std::chrono::high_resolution_clock::now();
             float rtt = std::chrono::duration<float, std::milli>(recvTime - sendTime).count();
 
             if (readOk && bytesRead > 0) {
                 std::vector<uint16_t> vals;
                 ModbusError err;
-                bool parsed = ModbusRTU::parseReadHoldingRegisters(rxBuffer, bytesRead, m_slaveId, GD200A::MONITOR_REG_COUNT, vals, err);
+                bool parsed = false;
+
+                // Sliding search for valid response in case of line transition noise
+                for (size_t offset = 0; offset + 5 <= bytesRead; ++offset) {
+                    if (rxBuffer[offset] == m_slaveId && (rxBuffer[offset+1] == 0x03 || (rxBuffer[offset+1] & 0x80))) {
+                        if (ModbusRTU::parseReadHoldingRegisters(rxBuffer + offset, bytesRead - offset, m_slaveId, GD200A::MONITOR_REG_COUNT, vals, err)) {
+                            parsed = true;
+                            break;
+                        }
+                    }
+                }
 
                 if (parsed && vals.size() >= 8) {
                     logPacket(false, rxBuffer, bytesRead, "RX: Telemetry Data (10 regs)");

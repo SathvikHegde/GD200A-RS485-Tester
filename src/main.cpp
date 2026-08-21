@@ -43,7 +43,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         wc.lpszClassName, 
         L"INVT GD200A RS485 Modbus RTU Tester & Monitor", 
         WS_OVERLAPPEDWINDOW, 
-        80, 60, 1360, 840, 
+        60, 40, 1400, 880, 
         nullptr, nullptr, wc.hInstance, nullptr
     );
 
@@ -70,9 +70,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     ImGuiIO& io = ImGui::GetIO(); (void)io;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 
-    // Load High-DPI Windows TrueType Fonts
+    // High-Resolution Font Rasterization Configuration
     ImFontConfig fontConfig;
-    fontConfig.OversampleH = 2;
+    fontConfig.OversampleH = 3;
     fontConfig.OversampleV = 2;
     fontConfig.PixelSnapH = true;
 
@@ -86,14 +86,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     const char* consolaPath = "C:\\Windows\\Fonts\\consola.ttf";
 
     if (GetFileAttributesA(segoePath) != INVALID_FILE_ATTRIBUTES) {
-        fontRegular = io.Fonts->AddFontFromFileTTF(segoePath, 16.5f, &fontConfig);
+        fontRegular = io.Fonts->AddFontFromFileTTF(segoePath, 18.0f, &fontConfig);
     }
     if (GetFileAttributesA(segoeBoldPath) != INVALID_FILE_ATTRIBUTES) {
-        fontBold = io.Fonts->AddFontFromFileTTF(segoeBoldPath, 17.5f, &fontConfig);
-        fontLarge = io.Fonts->AddFontFromFileTTF(segoeBoldPath, 26.0f, &fontConfig);
+        fontBold = io.Fonts->AddFontFromFileTTF(segoeBoldPath, 19.0f, &fontConfig);
+        fontLarge = io.Fonts->AddFontFromFileTTF(segoeBoldPath, 30.0f, &fontConfig);
     }
     if (GetFileAttributesA(consolaPath) != INVALID_FILE_ATTRIBUTES) {
-        fontMono = io.Fonts->AddFontFromFileTTF(consolaPath, 15.0f, &fontConfig);
+        fontMono = io.Fonts->AddFontFromFileTTF(consolaPath, 16.5f, &fontConfig);
     }
     if (!fontRegular) {
         fontRegular = io.Fonts->AddFontDefault();
@@ -194,7 +194,7 @@ bool CreateDeviceD3D(HWND hWnd) {
         &featureLevel, 
         &g_pd3dDeviceContext
     );
-    if (res == DXGI_ERROR_UNSUPPORTED) { // Fallback to WARP software rasterizer if hardware not available
+    if (res == DXGI_ERROR_UNSUPPORTED) {
         res = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, createDeviceFlags, featureLevelArray, 2, D3D11_SDK_VERSION, &sd, &g_pSwapChain, &g_pd3dDevice, &featureLevel, &g_pd3dDeviceContext);
     }
     if (res != S_OK) return false;
@@ -233,7 +233,7 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_ResizeHeight = (UINT)HIWORD(lParam);
             return 0;
         case WM_SYSCOMMAND:
-            if ((wParam & 0xfff0) == SC_KEYMENU) // Disable ALT application menu
+            if ((wParam & 0xfff0) == SC_KEYMENU)
                 return 0;
             break;
         case WM_DESTROY:

@@ -28,8 +28,16 @@ void AppUI::setFonts(ImFont* regular, ImFont* bold, ImFont* large, ImFont* mono)
     m_fontMono = mono;
 }
 
+void AppUI::applyScale(float scale) {
+    if (scale < 0.75f) scale = 0.75f;
+    if (scale > 2.50f) scale = 2.50f;
+    m_settings.uiScale = scale;
+    ImGui::GetIO().FontGlobalScale = scale;
+    Theme::applyTheme(m_settings.themeIdx, scale);
+}
+
 void AppUI::init() {
-    Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
+    applyScale(m_settings.uiScale);
     refreshPorts();
 }
 
@@ -82,7 +90,7 @@ void AppUI::render() {
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * m_settings.uiScale, 10.0f * m_settings.uiScale));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
 
     ImGui::Begin("GD200A Main Workspace", nullptr, windowFlags);
     ImGui::PopStyleVar(3);
@@ -178,36 +186,20 @@ void AppUI::renderMainMenuBar() {
         }
 
         if (ImGui::BeginMenu("View")) {
-            if (ImGui::BeginMenu("UI Scaling")) {
-                if (ImGui::MenuItem("100% (Compact)", nullptr, m_settings.uiScale == 1.0f)) {
-                    m_settings.uiScale = 1.0f;
-                    Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
-                }
-                if (ImGui::MenuItem("125% (Standard Laptop)", nullptr, m_settings.uiScale == 1.25f)) {
-                    m_settings.uiScale = 1.25f;
-                    Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
-                }
-                if (ImGui::MenuItem("150% (Recommended for 14\" 1080p)", nullptr, m_settings.uiScale == 1.50f)) {
-                    m_settings.uiScale = 1.50f;
-                    Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
-                }
-                if (ImGui::MenuItem("175% (High-Visibility)", nullptr, m_settings.uiScale == 1.75f)) {
-                    m_settings.uiScale = 1.75f;
-                    Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
-                }
-                if (ImGui::MenuItem("200% (Workbench / Touch)", nullptr, m_settings.uiScale == 2.0f)) {
-                    m_settings.uiScale = 2.0f;
-                    Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
-                }
-                ImGui::EndMenu();
-            }
+            ImGui::TextDisabled("Quick UI Scaling:");
+            if (ImGui::MenuItem("100% (Compact)", nullptr, m_settings.uiScale == 1.0f)) applyScale(1.0f);
+            if (ImGui::MenuItem("125% (Standard)", nullptr, m_settings.uiScale == 1.25f)) applyScale(1.25f);
+            if (ImGui::MenuItem("150% (Recommended 14\")", nullptr, m_settings.uiScale == 1.50f)) applyScale(1.50f);
+            if (ImGui::MenuItem("175% (Large)", nullptr, m_settings.uiScale == 1.75f)) applyScale(1.75f);
+            if (ImGui::MenuItem("200% (Extra Large)", nullptr, m_settings.uiScale == 2.0f)) applyScale(2.0f);
 
+            ImGui::Separator();
             if (ImGui::BeginMenu("Color Theme")) {
                 for (int i = 0; i < Theme::THEME_COUNT; ++i) {
                     bool isCur = (m_settings.themeIdx == i);
                     if (ImGui::MenuItem(Theme::getThemeName(i), nullptr, isCur)) {
                         m_settings.themeIdx = i;
-                        Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
+                        applyScale(m_settings.uiScale);
                     }
                 }
                 ImGui::EndMenu();
@@ -229,19 +221,26 @@ void AppUI::renderMainMenuBar() {
             ImGui::EndMenu();
         }
 
-        // Right side quick stats & settings button
-        float rightOffset = 180.0f * m_settings.uiScale;
-        ImGui::SameLine(ImGui::GetWindowWidth() - rightOffset);
+        // Live text scale slider directly on the top menu bar
+        ImGui::SameLine(ImGui::GetWindowWidth() - 340.0f);
+        ImGui::TextDisabled("Scale:");
+        ImGui::SameLine();
+        ImGui::PushItemWidth(100.0f);
+        if (ImGui::SliderFloat("##TopScaleSlider", &m_settings.uiScale, 0.75f, 2.50f, "%.2fx")) {
+            applyScale(m_settings.uiScale);
+        }
+        ImGui::PopItemWidth();
 
+        ImGui::SameLine();
         auto stats = m_controller.getCommStats();
         if (m_controller.isConnected()) {
-            ImGui::TextColored(Theme::COLOR_GREEN_RUN, "[LINK: %.0f ms]", stats.lastResponseTimeMs);
+            ImGui::TextColored(Theme::COLOR_GREEN_RUN, "[%.0f ms]", stats.lastResponseTimeMs);
         } else {
             ImGui::TextColored(Theme::COLOR_GRAY_DIM, "[OFFLINE]");
         }
 
         ImGui::SameLine();
-        if (ImGui::SmallButton(" Settings ⚙ ")) {
+        if (ImGui::SmallButton(" ⚙ Settings ")) {
             m_showSettingsModal = true;
         }
 
@@ -252,9 +251,8 @@ void AppUI::renderMainMenuBar() {
 void AppUI::renderHeaderBar() {
     bool connected = m_controller.isConnected();
 
-    float s = m_settings.uiScale;
     ImGui::Columns(2, "HeaderColumns", false);
-    ImGui::SetColumnWidth(0, 360.0f * s);
+    ImGui::SetColumnWidth(0, 340.0f);
 
     // Title / Header
     if (m_fontBold) ImGui::PushFont(m_fontBold);
@@ -268,7 +266,7 @@ void AppUI::renderHeaderBar() {
     ImGui::NextColumn();
 
     // Port Combo
-    ImGui::PushItemWidth(105.0f * s);
+    ImGui::PushItemWidth(100.0f);
     const char* currentPort = m_availablePorts.empty() ? "None" : m_availablePorts[m_selectedPortIdx].c_str();
     if (ImGui::BeginCombo("##PortCombo", currentPort)) {
         for (int i = 0; i < (int)m_availablePorts.size(); ++i) {
@@ -289,19 +287,19 @@ void AppUI::renderHeaderBar() {
 
     ImGui::SameLine();
     // Baud Combo
-    ImGui::PushItemWidth(90.0f * s);
+    ImGui::PushItemWidth(88.0f);
     ImGui::Combo("##BaudCombo", &m_selectedBaudIdx, BAUD_NAMES, IM_ARRAYSIZE(BAUD_NAMES));
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Baud Rate (GD200A Default: 9600 or 19200)");
 
     ImGui::SameLine();
     // Parity Combo
-    ImGui::PushItemWidth(110.0f * s);
+    ImGui::PushItemWidth(105.0f);
     ImGui::Combo("##ParityCombo", &m_selectedParityIdx, PARITY_NAMES, IM_ARRAYSIZE(PARITY_NAMES));
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Parity Setting (P14.02)");
 
     ImGui::SameLine();
     // Slave ID
-    ImGui::PushItemWidth(45.0f * s);
+    ImGui::PushItemWidth(45.0f);
     ImGui::InputInt("##SlaveId", &m_slaveId, 0, 0);
     if (m_slaveId < 1) m_slaveId = 1;
     if (m_slaveId > 247) m_slaveId = 247;
@@ -312,7 +310,7 @@ void AppUI::renderHeaderBar() {
     if (!connected) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.00f, 0.55f, 0.35f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.00f, 0.75f, 0.45f, 1.0f));
-        if (ImGui::Button(" Connect ", ImVec2(95.0f * s, 0.0f))) {
+        if (ImGui::Button(" Connect ", ImVec2(90.0f, 0.0f))) {
             SerialConfig cfg;
             cfg.portName = m_availablePorts.empty() ? "COM1" : m_availablePorts[m_selectedPortIdx];
             cfg.baudRate = BAUD_RATES[m_selectedBaudIdx];
@@ -329,7 +327,7 @@ void AppUI::renderHeaderBar() {
     } else {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.70f, 0.15f, 0.15f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.20f, 0.20f, 1.0f));
-        if (ImGui::Button(" Disconnect ", ImVec2(95.0f * s, 0.0f))) {
+        if (ImGui::Button(" Disconnect ", ImVec2(90.0f, 0.0f))) {
             m_controller.disconnect();
         }
         ImGui::PopStyleColor(2);
@@ -371,16 +369,16 @@ void AppUI::renderStatusBadge(const VFDTelemetry& telemetry) {
     ImDrawList* drawList = ImGui::GetWindowDrawList();
     ImVec2 pos = ImGui::GetCursorScreenPos();
     float width = ImGui::GetContentRegionAvail().x;
-    float height = 38.0f * m_settings.uiScale;
+    float height = 36.0f;
 
     drawList->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + height), ImGui::GetColorU32(ImVec4(badgeColor.x, badgeColor.y, badgeColor.z, 0.15f)), 6.0f);
     drawList->AddRect(pos, ImVec2(pos.x + width, pos.y + height), ImGui::GetColorU32(badgeColor), 6.0f, 0, 1.5f);
 
     // Glowing LED Dot
-    ImVec2 dotPos = ImVec2(pos.x + 18.0f * m_settings.uiScale, pos.y + height * 0.5f);
-    drawList->AddCircleFilled(dotPos, 6.0f * m_settings.uiScale, ImGui::GetColorU32(badgeColor));
+    ImVec2 dotPos = ImVec2(pos.x + 18.0f, pos.y + height * 0.5f);
+    drawList->AddCircleFilled(dotPos, 6.0f, ImGui::GetColorU32(badgeColor));
 
-    ImGui::SetCursorScreenPos(ImVec2(pos.x + 36.0f * m_settings.uiScale, pos.y + 8.0f * m_settings.uiScale));
+    ImGui::SetCursorScreenPos(ImVec2(pos.x + 36.0f, pos.y + 7.0f));
     
     if (m_fontBold) ImGui::PushFont(m_fontBold);
     ImGui::PushStyleColor(ImGuiCol_Text, badgeColor);
@@ -396,18 +394,17 @@ void AppUI::renderStatusBadge(const VFDTelemetry& telemetry) {
         ImGui::TextDisabled("| Frequency: %.2f Hz | Speed: %d RPM", telemetry.runFreq, telemetry.motorRPM);
     }
 
-    ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + height + 10.0f * m_settings.uiScale));
+    ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + height + 10.0f));
 }
 
 void AppUI::renderMetricCard(const char* label, const char* value, const char* unit, const ImVec4& accentColor, const char* sublabel) {
-    float s = m_settings.uiScale;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.12f, 0.15f, 0.20f, 0.90f));
-    ImGui::BeginChild(label, ImVec2(0, 92.0f * s), true, ImGuiWindowFlags_NoScrollbar);
+    ImGui::BeginChild(label, ImVec2(0, 96.0f), true, ImGuiWindowFlags_NoScrollbar);
 
     // Top Accent line
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 minP = ImGui::GetWindowPos();
-    ImVec2 maxP = ImVec2(minP.x + ImGui::GetWindowWidth(), minP.y + 3.0f * s);
+    ImVec2 maxP = ImVec2(minP.x + ImGui::GetWindowWidth(), minP.y + 3.0f);
     dl->AddRectFilled(minP, maxP, ImGui::GetColorU32(accentColor));
 
     ImGui::TextDisabled("%s", label);
@@ -438,7 +435,6 @@ void AppUI::renderMetricCard(const char* label, const char* value, const char* u
 void AppUI::renderDashboardTab() {
     auto telemetry = m_controller.getTelemetry();
     auto stats = m_controller.getCommStats();
-    float s = m_settings.uiScale;
 
     // 1. Status Banner
     renderStatusBadge(telemetry);
@@ -500,7 +496,7 @@ void AppUI::renderDashboardTab() {
 
     // Link Health
     ImGui::Spacing();
-    ImGui::TextDisabled("RS485 Link Health: TX: %d | RX: %d | Timeouts: %d | CRC Errs: %d | Latency: %.1f ms",
+    ImGui::TextDisabled("RS485 Link: TX: %d | RX: %d | Timeouts: %d | CRC Errs: %d | Latency: %.1f ms",
         stats.txCount, stats.rxCount, stats.timeoutCount, stats.crcErrorCount, stats.lastResponseTimeMs);
 
     // RIGHT COLUMN: DRIVE CONTROLS
@@ -511,13 +507,13 @@ void AppUI::renderDashboardTab() {
     if (m_fontBold) ImGui::PopFont();
     ImGui::Spacing();
 
-    float btnWidth = (ImGui::GetContentRegionAvail().x - 12.0f * s) * 0.5f;
+    float btnWidth = (ImGui::GetContentRegionAvail().x - 10.0f) * 0.5f;
 
     // START FORWARD (F5)
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.05f, 0.50f, 0.25f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.10f, 0.65f, 0.35f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.02f, 0.40f, 0.20f, 1.00f));
-    if (ImGui::Button(" RUN FORWARD [F5] ", ImVec2(btnWidth, 44.0f * s))) {
+    if (ImGui::Button(" RUN FORWARD [F5] ", ImVec2(btnWidth, 44.0f))) {
         m_controller.cmdStartForward();
     }
     ImGui::PopStyleColor(3);
@@ -528,7 +524,7 @@ void AppUI::renderDashboardTab() {
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.00f, 0.40f, 0.55f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.00f, 0.55f, 0.70f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.00f, 0.30f, 0.45f, 1.00f));
-    if (ImGui::Button(" RUN REVERSE [F6] ", ImVec2(btnWidth, 44.0f * s))) {
+    if (ImGui::Button(" RUN REVERSE [F6] ", ImVec2(btnWidth, 44.0f))) {
         m_controller.cmdStartReverse();
     }
     ImGui::PopStyleColor(3);
@@ -539,7 +535,7 @@ void AppUI::renderDashboardTab() {
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.60f, 0.45f, 0.00f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.75f, 0.55f, 0.00f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.50f, 0.35f, 0.00f, 1.00f));
-    if (ImGui::Button(" DECEL STOP [Space] ", ImVec2(btnWidth, 44.0f * s))) {
+    if (ImGui::Button(" DECEL STOP [Space] ", ImVec2(btnWidth, 44.0f))) {
         m_controller.cmdDecelStop();
     }
     ImGui::PopStyleColor(3);
@@ -550,7 +546,7 @@ void AppUI::renderDashboardTab() {
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.12f, 0.15f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90f, 0.20f, 0.25f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.60f, 0.08f, 0.10f, 1.00f));
-    if (ImGui::Button(" COAST STOP [Esc] ", ImVec2(btnWidth, 44.0f * s))) {
+    if (ImGui::Button(" COAST STOP [Esc] ", ImVec2(btnWidth, 44.0f))) {
         m_controller.cmdCoastStop();
     }
     ImGui::PopStyleColor(3);
@@ -560,7 +556,7 @@ void AppUI::renderDashboardTab() {
     // FAULT RESET (F9)
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.40f, 0.20f, 0.60f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.55f, 0.30f, 0.75f, 1.00f));
-    if (ImGui::Button(" RESET FAULT [F9] ", ImVec2(ImGui::GetContentRegionAvail().x, 36.0f * s))) {
+    if (ImGui::Button(" RESET FAULT [F9] ", ImVec2(ImGui::GetContentRegionAvail().x, 38.0f))) {
         m_controller.cmdFaultReset();
     }
     ImGui::PopStyleColor(2);
@@ -575,12 +571,12 @@ void AppUI::renderDashboardTab() {
     if (m_fontBold) ImGui::PopFont();
     ImGui::Spacing();
 
-    ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x - 120.0f * s);
+    ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x - 120.0f);
     bool sliderChanged = ImGui::SliderFloat("##FreqSlider", &m_targetFreqHz, 0.0f, m_settings.motorMaxFreq, "%.2f Hz");
     ImGui::PopItemWidth();
 
     ImGui::SameLine();
-    ImGui::PushItemWidth(110.0f * s);
+    ImGui::PushItemWidth(110.0f);
     bool inputChanged = ImGui::InputFloat("##FreqInput", &m_targetFreqHz, 0.5f, 5.0f, "%.2f");
     ImGui::PopItemWidth();
 
@@ -590,7 +586,7 @@ void AppUI::renderDashboardTab() {
     // Presets
     ImGui::TextDisabled("Quick Presets:");
     ImGui::SameLine();
-    float presetBtnW = 48.0f * s;
+    float presetBtnW = 48.0f;
     if (ImGui::Button("0 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 0.0f; m_controller.cmdSetFrequencyHz(0.0f, m_settings.motorMaxFreq); }
     ImGui::SameLine();
     if (ImGui::Button("10 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 10.0f; m_controller.cmdSetFrequencyHz(10.0f, m_settings.motorMaxFreq); }
@@ -606,7 +602,7 @@ void AppUI::renderDashboardTab() {
     ImGui::Checkbox("Auto-apply when slider moves", &m_autoApplyFreq);
     ImGui::SameLine();
 
-    if (ImGui::Button(" APPLY FREQUENCY (0x2001) ", ImVec2(220.0f * s, 34.0f * s)) || ((sliderChanged || inputChanged) && m_autoApplyFreq)) {
+    if (ImGui::Button(" APPLY FREQUENCY (0x2001) ", ImVec2(220.0f, 34.0f)) || ((sliderChanged || inputChanged) && m_autoApplyFreq)) {
         m_controller.cmdSetFrequencyHz(m_targetFreqHz, m_settings.motorMaxFreq);
         m_lastSentFreq = m_targetFreqHz;
     }
@@ -651,19 +647,19 @@ void AppUI::renderWaveformTab() {
 
         if (!history.time.empty()) {
             if (m_showFreqTrace) {
-                ImPlot::SetNextLineStyle(Theme::COLOR_GREEN_RUN, 2.0f * m_settings.uiScale);
+                ImPlot::SetNextLineStyle(Theme::COLOR_GREEN_RUN, 2.0f);
                 ImPlot::PlotLine("Run Freq (Hz)", history.time.data(), history.runFreq.data(), (int)history.time.size());
             }
             if (m_showCurrentTrace) {
-                ImPlot::SetNextLineStyle(Theme::COLOR_AMBER_STOP, 2.0f * m_settings.uiScale);
+                ImPlot::SetNextLineStyle(Theme::COLOR_AMBER_STOP, 2.0f);
                 ImPlot::PlotLine("Current (A)", history.time.data(), history.current.data(), (int)history.time.size());
             }
             if (m_showBusVoltTrace) {
-                ImPlot::SetNextLineStyle(Theme::COLOR_CYAN_ACCENT, 1.5f * m_settings.uiScale);
+                ImPlot::SetNextLineStyle(Theme::COLOR_CYAN_ACCENT, 1.5f);
                 ImPlot::PlotLine("DC Bus (V)", history.time.data(), history.busVoltage.data(), (int)history.time.size());
             }
             if (m_showOutVoltTrace) {
-                ImPlot::SetNextLineStyle(ImVec4(0.85f, 0.40f, 1.00f, 1.0f), 1.5f * m_settings.uiScale);
+                ImPlot::SetNextLineStyle(ImVec4(0.85f, 0.40f, 1.00f, 1.0f), 1.5f);
                 ImPlot::PlotLine("Out Volt (V)", history.time.data(), history.outVoltage.data(), (int)history.time.size());
             }
         }
@@ -682,7 +678,7 @@ void AppUI::renderDiagnosticsTab() {
 
     // Active Fault Card
     ImGui::PushStyleColor(ImGuiCol_ChildBg, telemetry.isFaulted ? ImVec4(0.25f, 0.08f, 0.08f, 0.9f) : ImVec4(0.08f, 0.18f, 0.12f, 0.9f));
-    ImGui::BeginChild("ActiveFaultPanel", ImVec2(0, 140.0f * m_settings.uiScale), true);
+    ImGui::BeginChild("ActiveFaultPanel", ImVec2(0, 140.0f), true);
 
     if (m_fontBold) ImGui::PushFont(m_fontBold);
     ImGui::Text("CURRENT FAULT STATUS: %s (Code %d / Parameter P07.27)", telemetry.faultMnemonic.c_str(), telemetry.faultCode);
@@ -722,10 +718,10 @@ void AppUI::renderDiagnosticsTab() {
     if (m_fontBold) ImGui::PopFont();
 
     const auto& faultTable = GD200A::getFaultTable();
-    if (ImGui::BeginTable("FaultDictTable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 320.0f * m_settings.uiScale))) {
-        ImGui::TableSetupColumn("Code", ImGuiTableColumnFlags_WidthFixed, 50.0f * m_settings.uiScale);
-        ImGui::TableSetupColumn("Code Name", ImGuiTableColumnFlags_WidthFixed, 90.0f * m_settings.uiScale);
-        ImGui::TableSetupColumn("Fault Description", ImGuiTableColumnFlags_WidthFixed, 230.0f * m_settings.uiScale);
+    if (ImGui::BeginTable("FaultDictTable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 320.0f))) {
+        ImGui::TableSetupColumn("Code", ImGuiTableColumnFlags_WidthFixed, 50.0f);
+        ImGui::TableSetupColumn("Code Name", ImGuiTableColumnFlags_WidthFixed, 90.0f);
+        ImGui::TableSetupColumn("Fault Description", ImGuiTableColumnFlags_WidthFixed, 230.0f);
         ImGui::TableSetupColumn("Probable Causes", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("Troubleshooting Remedies", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableHeadersRow();
@@ -766,9 +762,9 @@ void AppUI::renderPacketSnifferTab() {
     ImGui::Spacing();
 
     if (ImGui::BeginTable("PacketTable", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, -1))) {
-        ImGui::TableSetupColumn("Time (s)", ImGuiTableColumnFlags_WidthFixed, 85.0f * m_settings.uiScale);
-        ImGui::TableSetupColumn("Dir", ImGuiTableColumnFlags_WidthFixed, 55.0f * m_settings.uiScale);
-        ImGui::TableSetupColumn("Hex Frame Data", ImGuiTableColumnFlags_WidthFixed, 340.0f * m_settings.uiScale);
+        ImGui::TableSetupColumn("Time (s)", ImGuiTableColumnFlags_WidthFixed, 85.0f);
+        ImGui::TableSetupColumn("Dir", ImGuiTableColumnFlags_WidthFixed, 55.0f);
+        ImGui::TableSetupColumn("Hex Frame Data", ImGuiTableColumnFlags_WidthFixed, 340.0f);
         ImGui::TableSetupColumn("Transaction Description", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableHeadersRow();
 
@@ -812,14 +808,13 @@ void AppUI::renderPacketSnifferTab() {
 }
 
 void AppUI::renderCustomRegisterTab() {
-    float s = m_settings.uiScale;
     if (m_fontBold) ImGui::PushFont(m_fontBold);
     ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "ARBITRARY MODBUS REGISTER READ / WRITE TOOL");
     if (m_fontBold) ImGui::PopFont();
     ImGui::TextDisabled("Allows manual reading and writing of any GD200A parameter (P00-P20 group or 0x2000/0x3000 series).");
     ImGui::Spacing();
 
-    ImGui::PushItemWidth(130.0f * s);
+    ImGui::PushItemWidth(130.0f);
     ImGui::InputText("Register Address (Hex/Dec)", m_customAddrStr, sizeof(m_customAddrStr));
     ImGui::SameLine();
     ImGui::Checkbox("Addr is Hex##AddrHex", &m_isAddrHex);
@@ -850,14 +845,14 @@ void AppUI::renderCustomRegisterTab() {
     ImGui::Spacing();
 
     // Read Button
-    if (ImGui::Button(" READ REGISTER (FC 0x03) ", ImVec2(220.0f * s, 38.0f * s))) {
+    if (ImGui::Button(" READ REGISTER (FC 0x03) ", ImVec2(220.0f, 38.0f))) {
         m_controller.readCustomRegister(addr);
     }
 
     ImGui::SameLine();
 
     // Write Button
-    if (ImGui::Button(" WRITE REGISTER (FC 0x06) ", ImVec2(220.0f * s, 38.0f * s))) {
+    if (ImGui::Button(" WRITE REGISTER (FC 0x06) ", ImVec2(220.0f, 38.0f))) {
         m_controller.writeCustomRegister(addr, val);
     }
 
@@ -895,43 +890,40 @@ void AppUI::renderCustomRegisterTab() {
 // -------------------------------------------------------------
 
 void AppUI::renderSettingsModal() {
-    float s = m_settings.uiScale;
-    ImGui::SetNextWindowSize(ImVec2(620.0f * s, 480.0f * s), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(640.0f, 500.0f), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Settings & Configuration ⚙", &m_showSettingsModal, ImGuiWindowFlags_NoCollapse)) {
         if (ImGui::BeginTabBar("SettingsTabBar")) {
             // Tab 1: Display & Scaling
             if (ImGui::BeginTabItem("Display & Scaling")) {
                 ImGui::Spacing();
-                ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "User Interface Scaling (14\" 1080p Display Optimization):");
+                ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "Continuous Text & UI Scaling Slider (0.75x to 2.50x):");
                 ImGui::Spacing();
 
-                float oldScale = m_settings.uiScale;
-                ImGui::SliderFloat("UI Scale Factor", &m_settings.uiScale, 1.0f, 2.0f, "%.2fx");
-                
-                ImGui::TextDisabled("Quick Presets:");
-                ImGui::SameLine();
-                if (ImGui::Button("100% (Compact)")) m_settings.uiScale = 1.0f;
-                ImGui::SameLine();
-                if (ImGui::Button("125% (Standard)")) m_settings.uiScale = 1.25f;
-                ImGui::SameLine();
-                if (ImGui::Button("150% (Recommended 14\")")) m_settings.uiScale = 1.50f;
-                ImGui::SameLine();
-                if (ImGui::Button("175% (Large)")) m_settings.uiScale = 1.75f;
-
-                if (oldScale != m_settings.uiScale) {
-                    Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
+                float currentScale = m_settings.uiScale;
+                if (ImGui::SliderFloat("Scale Slider", &currentScale, 0.75f, 2.50f, "%.2fx")) {
+                    applyScale(currentScale);
                 }
+                
+                ImGui::Spacing();
+                ImGui::TextDisabled("Quick Presets (or drag slider continuously above):");
+                if (ImGui::Button("1.00x (Compact)")) applyScale(1.00f);
+                ImGui::SameLine();
+                if (ImGui::Button("1.25x (Default)")) applyScale(1.25f);
+                ImGui::SameLine();
+                if (ImGui::Button("1.50x (Recommended 14\")")) applyScale(1.50f);
+                ImGui::SameLine();
+                if (ImGui::Button("1.75x (Large)")) applyScale(1.75f);
+                ImGui::SameLine();
+                if (ImGui::Button("2.00x (Extra Large)")) applyScale(2.00f);
 
                 ImGui::Spacing();
                 ImGui::Separator();
                 ImGui::Spacing();
 
                 ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "Color Theme:");
-                int oldTheme = m_settings.themeIdx;
                 const char* themeNames[] = { "Cyber Obsidian (Neon Cyan)", "Slate Industrial (Deep Navy)", "High-Contrast SCADA (Black/Yellow)", "Amber Monochromatic (Industrial CRT)" };
-                ImGui::Combo("Active Theme", &m_settings.themeIdx, themeNames, IM_ARRAYSIZE(themeNames));
-                if (oldTheme != m_settings.themeIdx) {
-                    Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
+                if (ImGui::Combo("Active Theme", &m_settings.themeIdx, themeNames, IM_ARRAYSIZE(themeNames))) {
+                    applyScale(m_settings.uiScale);
                 }
 
                 ImGui::Spacing();
@@ -1010,7 +1002,7 @@ void AppUI::renderSettingsModal() {
         ImGui::Separator();
         ImGui::Spacing();
 
-        if (ImGui::Button(" Close Settings ", ImVec2(140.0f * s, 0))) {
+        if (ImGui::Button(" Close Settings ", ImVec2(140.0f, 0))) {
             m_showSettingsModal = false;
         }
     }
@@ -1018,8 +1010,7 @@ void AppUI::renderSettingsModal() {
 }
 
 void AppUI::renderWiringDiagramModal() {
-    float s = m_settings.uiScale;
-    ImGui::SetNextWindowSize(ImVec2(680.0f * s, 480.0f * s), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(700.0f, 500.0f), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("RS485 Hardware Wiring & Pinout Guide", &m_showWiringModal)) {
         if (m_fontBold) ImGui::PushFont(m_fontBold);
         ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "Connection Schematics for INVT GD200A");
@@ -1064,21 +1055,20 @@ void AppUI::renderWiringDiagramModal() {
         ImGui::BulletText("P14.02 = 0 (8-N-1: 8 data bits, no parity, 1 stop bit)");
 
         ImGui::Spacing();
-        if (ImGui::Button("Close Guide", ImVec2(120.0f * s, 0))) m_showWiringModal = false;
+        if (ImGui::Button("Close Guide", ImVec2(120.0f, 0))) m_showWiringModal = false;
     }
     ImGui::End();
 }
 
 void AppUI::renderRegisterScannerModal() {
-    float s = m_settings.uiScale;
-    ImGui::SetNextWindowSize(ImVec2(600.0f * s, 440.0f * s), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(620.0f, 460.0f), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Batch Register Scanner Tool", &m_showScannerModal)) {
         if (m_fontBold) ImGui::PushFont(m_fontBold);
         ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "Scan and Read Consecutive GD200A Holding Registers");
         if (m_fontBold) ImGui::PopFont();
         ImGui::Spacing();
 
-        ImGui::PushItemWidth(120.0f * s);
+        ImGui::PushItemWidth(120.0f);
         ImGui::InputText("Start Address (Hex)", m_scanStartHexStr, sizeof(m_scanStartHexStr));
         ImGui::SameLine();
         ImGui::SliderInt("Register Count", &m_scanCount, 1, 20);
@@ -1088,7 +1078,7 @@ void AppUI::renderRegisterScannerModal() {
         sscanf_s(m_scanStartHexStr, "%hx", &startAddr);
 
         ImGui::SameLine();
-        if (ImGui::Button(" Start Scan ", ImVec2(120.0f * s, 0))) {
+        if (ImGui::Button(" Start Scan ", ImVec2(120.0f, 0))) {
             m_scannedResults.clear();
             for (int i = 0; i < m_scanCount; ++i) {
                 m_controller.readCustomRegister((uint16_t)(startAddr + i));
@@ -1099,11 +1089,11 @@ void AppUI::renderRegisterScannerModal() {
         ImGui::Separator();
         ImGui::Spacing();
 
-        if (ImGui::BeginTable("ScanTable", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 240.0f * s))) {
-            ImGui::TableSetupColumn("Offset", ImGuiTableColumnFlags_WidthFixed, 60.0f * s);
-            ImGui::TableSetupColumn("Hex Address", ImGuiTableColumnFlags_WidthFixed, 100.0f * s);
+        if (ImGui::BeginTable("ScanTable", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 240.0f))) {
+            ImGui::TableSetupColumn("Offset", ImGuiTableColumnFlags_WidthFixed, 60.0f);
+            ImGui::TableSetupColumn("Hex Address", ImGuiTableColumnFlags_WidthFixed, 100.0f);
             ImGui::TableSetupColumn("Parameter Name", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("Raw Hex / Dec Value", ImGuiTableColumnFlags_WidthFixed, 150.0f * s);
+            ImGui::TableSetupColumn("Raw Hex / Dec Value", ImGuiTableColumnFlags_WidthFixed, 150.0f);
             ImGui::TableHeadersRow();
 
             for (int i = 0; i < m_scanCount; ++i) {
@@ -1136,14 +1126,13 @@ void AppUI::renderRegisterScannerModal() {
         }
 
         ImGui::Spacing();
-        if (ImGui::Button("Close Scanner", ImVec2(120.0f * s, 0))) m_showScannerModal = false;
+        if (ImGui::Button("Close Scanner", ImVec2(120.0f, 0))) m_showScannerModal = false;
     }
     ImGui::End();
 }
 
 void AppUI::renderManualCheatSheetModal() {
-    float s = m_settings.uiScale;
-    ImGui::SetNextWindowSize(ImVec2(660.0f * s, 480.0f * s), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(680.0f, 500.0f), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("GD200A Manual & Register Cheat Sheet", &m_showManualModal)) {
         if (m_fontBold) ImGui::PushFont(m_fontBold);
         ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "INVT Goodrive200A Quick Reference Guide");
@@ -1175,19 +1164,18 @@ void AppUI::renderManualCheatSheetModal() {
         ImGui::BulletText("0x071B: Parameter P07.27 (Latest Active Fault Code)");
 
         ImGui::Spacing();
-        if (ImGui::Button("Close Cheat Sheet", ImVec2(140.0f * s, 0))) m_showManualModal = false;
+        if (ImGui::Button("Close Cheat Sheet", ImVec2(140.0f, 0))) m_showManualModal = false;
     }
     ImGui::End();
 }
 
 void AppUI::renderAboutModal() {
-    float s = m_settings.uiScale;
-    ImGui::SetNextWindowSize(ImVec2(480.0f * s, 260.0f * s), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(500.0f, 280.0f), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("About GD200A Tester", &m_showAboutModal, ImGuiWindowFlags_NoResize)) {
         if (m_fontBold) ImGui::PushFont(m_fontBold);
         ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "INVT Goodrive200A (GD200A) RS485 Tester");
         if (m_fontBold) ImGui::PopFont();
-        ImGui::TextDisabled("Version 1.2.0 (High-DPI Optimized)");
+        ImGui::TextDisabled("Version 1.3.0 (Continuous Font Scaling)");
         ImGui::Separator();
         ImGui::Spacing();
 
@@ -1199,7 +1187,7 @@ void AppUI::renderAboutModal() {
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
-        if (ImGui::Button("Close", ImVec2(100.0f * s, 0))) m_showAboutModal = false;
+        if (ImGui::Button("Close", ImVec2(100.0f, 0))) m_showAboutModal = false;
     }
     ImGui::End();
 }

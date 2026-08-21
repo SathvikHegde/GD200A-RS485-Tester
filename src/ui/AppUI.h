@@ -8,7 +8,7 @@
 #include <utility>
 
 struct AppSettings {
-    float uiScale = 1.25f;              // Real-time scaling (1.0x to 2.0x, default 1.25x for 14" 1080p)
+    float uiScale = 1.25f;              // Real-time continuous font & UI scaling (0.75x to 2.50x)
     int themeIdx = Theme::THEME_CYBER_OBSIDIAN;
     int motorPoles = 4;                 // 2-pole (3000rpm), 4-pole (1500rpm), 6-pole (1000rpm)
     float motorRatedFreq = 50.0f;       // Base frequency (50Hz / 60Hz)
@@ -28,6 +28,7 @@ public:
     void init();
     void render();
     void refreshPorts();
+    void applyScale(float scale);
 
 private:
     void renderMainMenuBar();

@@ -2,19 +2,35 @@
 
 #include "imgui.h"
 #include "VFDController.h"
+#include "Theme.h"
 #include <string>
 #include <vector>
+#include <utility>
+
+struct AppSettings {
+    float uiScale = 1.25f;              // Real-time scaling (1.0x to 2.0x, default 1.25x for 14" 1080p)
+    int themeIdx = Theme::THEME_CYBER_OBSIDIAN;
+    int motorPoles = 4;                 // 2-pole (3000rpm), 4-pole (1500rpm), 6-pole (1000rpm)
+    float motorRatedFreq = 50.0f;       // Base frequency (50Hz / 60Hz)
+    float motorMaxFreq = 50.0f;         // P00.03 Upper limit
+    int pollIntervalMs = 100;           // Background poll rate
+    int readTimeoutMs = 250;            // RS485 read timeout
+    bool autoReconnect = false;
+    bool flashOnTrip = true;
+};
 
 class AppUI {
 public:
     AppUI();
     ~AppUI();
 
+    void setFonts(ImFont* regular, ImFont* bold, ImFont* large, ImFont* mono);
     void init();
     void render();
     void refreshPorts();
 
 private:
+    void renderMainMenuBar();
     void renderHeaderBar();
     void renderDashboardTab();
     void renderWaveformTab();
@@ -22,10 +38,25 @@ private:
     void renderPacketSnifferTab();
     void renderCustomRegisterTab();
 
+    // Modals & Tool Windows
+    void renderSettingsModal();
+    void renderWiringDiagramModal();
+    void renderRegisterScannerModal();
+    void renderManualCheatSheetModal();
+    void renderAboutModal();
+
+    void handleShortcuts();
     void renderStatusBadge(const VFDTelemetry& telemetry);
     void renderMetricCard(const char* label, const char* value, const char* unit, const ImVec4& accentColor, const char* sublabel = nullptr);
 
     VFDController m_controller;
+    AppSettings m_settings;
+
+    // Font references
+    ImFont* m_fontRegular = nullptr;
+    ImFont* m_fontBold = nullptr;
+    ImFont* m_fontLarge = nullptr;
+    ImFont* m_fontMono = nullptr;
 
     // Connection configuration
     std::vector<std::string> m_availablePorts;
@@ -40,7 +71,6 @@ private:
 
     // Control parameters
     float m_targetFreqHz = 25.0f;
-    float m_maxFreqHz = 50.0f;
     bool m_autoApplyFreq = false;
     float m_lastSentFreq = -1.0f;
 
@@ -63,4 +93,17 @@ private:
     bool m_filterErrorsOnly = false;
     bool m_autoScrollLogs = true;
     char m_packetSearch[64] = "";
+
+    // Modals Visibility
+    bool m_showSettingsModal = false;
+    bool m_showWiringModal = false;
+    bool m_showScannerModal = false;
+    bool m_showManualModal = false;
+    bool m_showAboutModal = false;
+
+    // Register Scanner state
+    char m_scanStartHexStr[32] = "3000";
+    int m_scanCount = 10;
+    std::vector<std::pair<uint16_t, uint16_t>> m_scannedResults;
+    bool m_scannerPending = false;
 };

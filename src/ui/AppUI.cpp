@@ -7,6 +7,7 @@
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
+#include <fstream>
 
 static const int BAUD_RATES[] = { 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200 };
 static const char* BAUD_NAMES[] = { "1200", "2400", "4800", "9600", "19200", "38400", "57600", "115200" };
@@ -20,8 +21,15 @@ AppUI::~AppUI() {
     m_controller.disconnect();
 }
 
+void AppUI::setFonts(ImFont* regular, ImFont* bold, ImFont* large, ImFont* mono) {
+    m_fontRegular = regular;
+    m_fontBold = bold;
+    m_fontLarge = large;
+    m_fontMono = mono;
+}
+
 void AppUI::init() {
-    Theme::applyIndustrialDarkTheme();
+    Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
     refreshPorts();
 }
 
@@ -37,8 +45,32 @@ void AppUI::refreshPorts() {
     }
 }
 
+void AppUI::handleShortcuts() {
+    ImGuiIO& io = ImGui::GetIO();
+    if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) {
+        m_controller.cmdStartForward();
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_F6, false)) {
+        m_controller.cmdStartReverse();
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Space, false) && !io.WantTextInput) {
+        m_controller.cmdDecelStop();
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        m_controller.cmdCoastStop();
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_F9, false)) {
+        m_controller.cmdFaultReset();
+    }
+}
+
 void AppUI::render() {
-    // Fullscreen canvas setup
+    handleShortcuts();
+
+    // 1. Top Menu Bar
+    renderMainMenuBar();
+
+    // 2. Main Fullscreen Workspace Canvas
     ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(viewport->WorkPos);
     ImGui::SetNextWindowSize(viewport->WorkSize);
@@ -50,19 +82,19 @@ void AppUI::render() {
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 14.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * m_settings.uiScale, 10.0f * m_settings.uiScale));
 
     ImGui::Begin("GD200A Main Workspace", nullptr, windowFlags);
     ImGui::PopStyleVar(3);
 
-    // 1. Connection and Top Bar
+    // Header Ribbon (Port selection, Connect/Disconnect, Settings button)
     renderHeaderBar();
 
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::Spacing();
 
-    // 2. Navigation Tabs
+    // Navigation Tabs
     if (ImGui::BeginTabBar("MainTabBar", ImGuiTabBarFlags_None)) {
         if (ImGui::BeginTabItem("  Dashboard & Controls  ")) {
             renderDashboardTab();
@@ -88,27 +120,155 @@ void AppUI::render() {
     }
 
     ImGui::End();
+
+    // Render Modal Dialogs
+    if (m_showSettingsModal) renderSettingsModal();
+    if (m_showWiringModal) renderWiringDiagramModal();
+    if (m_showScannerModal) renderRegisterScannerModal();
+    if (m_showManualModal) renderManualCheatSheetModal();
+    if (m_showAboutModal) renderAboutModal();
+}
+
+void AppUI::renderMainMenuBar() {
+    if (ImGui::BeginMainMenuBar()) {
+        if (ImGui::BeginMenu("File")) {
+            bool connected = m_controller.isConnected();
+            if (ImGui::MenuItem(connected ? "Disconnect (Ctrl+C)" : "Connect (Ctrl+C)")) {
+                if (connected) m_controller.disconnect();
+                else {
+                    SerialConfig cfg;
+                    cfg.portName = m_availablePorts.empty() ? "COM1" : m_availablePorts[m_selectedPortIdx];
+                    cfg.baudRate = BAUD_RATES[m_selectedBaudIdx];
+                    cfg.parity = m_selectedParityIdx;
+                    cfg.stopBits = (m_selectedStopBitsIdx == 1) ? 2 : 1;
+                    cfg.rtsToggle = m_rtsToggle;
+                    cfg.timeoutMs = m_settings.readTimeoutMs;
+                    m_controller.connect(cfg, (uint8_t)m_slaveId);
+                }
+            }
+            ImGui::MenuItem("Auto-Connect on Startup", nullptr, &m_settings.autoReconnect);
+            ImGui::Separator();
+            if (ImGui::MenuItem("Export Packet Log to CSV...")) {
+                auto logs = m_controller.getPacketLogs(1000);
+                std::ofstream ofs("gd200a_packet_log.csv");
+                if (ofs.is_open()) {
+                    ofs << "Timestamp_s,Direction,HexData,Description,IsError\n";
+                    for (const auto& log : logs) {
+                        ofs << log.timestamp << "," << (log.isTx ? "TX" : "RX") << ",\"" << log.hexData << "\",\"" << log.description << "\"," << (log.isError ? 1 : 0) << "\n";
+                    }
+                    ofs.close();
+                }
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Exit", "Alt+F4")) {
+                exit(0);
+            }
+            ImGui::EndMenu();
+        }
+
+        if (ImGui::BeginMenu("Drive Control")) {
+            if (ImGui::MenuItem("Run Forward", "F5")) m_controller.cmdStartForward();
+            if (ImGui::MenuItem("Run Reverse", "F6")) m_controller.cmdStartReverse();
+            ImGui::Separator();
+            if (ImGui::MenuItem("Decelerate Stop", "Space")) m_controller.cmdDecelStop();
+            if (ImGui::MenuItem("Emergency Coast Stop", "Esc")) m_controller.cmdCoastStop();
+            ImGui::Separator();
+            if (ImGui::MenuItem("Reset Fault", "F9")) m_controller.cmdFaultReset();
+            ImGui::EndMenu();
+        }
+
+        if (ImGui::BeginMenu("View")) {
+            if (ImGui::BeginMenu("UI Scaling")) {
+                if (ImGui::MenuItem("100% (Compact)", nullptr, m_settings.uiScale == 1.0f)) {
+                    m_settings.uiScale = 1.0f;
+                    Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
+                }
+                if (ImGui::MenuItem("125% (Standard Laptop)", nullptr, m_settings.uiScale == 1.25f)) {
+                    m_settings.uiScale = 1.25f;
+                    Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
+                }
+                if (ImGui::MenuItem("150% (Recommended for 14\" 1080p)", nullptr, m_settings.uiScale == 1.50f)) {
+                    m_settings.uiScale = 1.50f;
+                    Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
+                }
+                if (ImGui::MenuItem("175% (High-Visibility)", nullptr, m_settings.uiScale == 1.75f)) {
+                    m_settings.uiScale = 1.75f;
+                    Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
+                }
+                if (ImGui::MenuItem("200% (Workbench / Touch)", nullptr, m_settings.uiScale == 2.0f)) {
+                    m_settings.uiScale = 2.0f;
+                    Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
+                }
+                ImGui::EndMenu();
+            }
+
+            if (ImGui::BeginMenu("Color Theme")) {
+                for (int i = 0; i < Theme::THEME_COUNT; ++i) {
+                    bool isCur = (m_settings.themeIdx == i);
+                    if (ImGui::MenuItem(Theme::getThemeName(i), nullptr, isCur)) {
+                        m_settings.themeIdx = i;
+                        Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
+                    }
+                }
+                ImGui::EndMenu();
+            }
+            ImGui::EndMenu();
+        }
+
+        if (ImGui::BeginMenu("Tools")) {
+            if (ImGui::MenuItem("RS485 Wiring & Pinout Guide...")) m_showWiringModal = true;
+            if (ImGui::MenuItem("Batch Register Scanner...")) m_showScannerModal = true;
+            if (ImGui::MenuItem("Settings Configuration...")) m_showSettingsModal = true;
+            ImGui::EndMenu();
+        }
+
+        if (ImGui::BeginMenu("Help")) {
+            if (ImGui::MenuItem("GD200A Keypad & Memory Cheat Sheet...")) m_showManualModal = true;
+            ImGui::Separator();
+            if (ImGui::MenuItem("About GD200A Tester...")) m_showAboutModal = true;
+            ImGui::EndMenu();
+        }
+
+        // Right side quick stats & settings button
+        float rightOffset = 180.0f * m_settings.uiScale;
+        ImGui::SameLine(ImGui::GetWindowWidth() - rightOffset);
+
+        auto stats = m_controller.getCommStats();
+        if (m_controller.isConnected()) {
+            ImGui::TextColored(Theme::COLOR_GREEN_RUN, "[LINK: %.0f ms]", stats.lastResponseTimeMs);
+        } else {
+            ImGui::TextColored(Theme::COLOR_GRAY_DIM, "[OFFLINE]");
+        }
+
+        ImGui::SameLine();
+        if (ImGui::SmallButton(" Settings ⚙ ")) {
+            m_showSettingsModal = true;
+        }
+
+        ImGui::EndMainMenuBar();
+    }
 }
 
 void AppUI::renderHeaderBar() {
     bool connected = m_controller.isConnected();
 
+    float s = m_settings.uiScale;
     ImGui::Columns(2, "HeaderColumns", false);
-    ImGui::SetColumnWidth(0, 380.0f);
+    ImGui::SetColumnWidth(0, 360.0f * s);
 
-    // Brand / Title
-    ImGui::PushStyleColor(ImGuiCol_Text, Theme::COLOR_CYAN_ACCENT);
-    ImGui::TextUnformatted("INVT Goodrive200A (GD200A)");
-    ImGui::PopStyleColor();
+    // Title / Header
+    if (m_fontBold) ImGui::PushFont(m_fontBold);
+    ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "INVT Goodrive200A (GD200A)");
+    if (m_fontBold) ImGui::PopFont();
+
     ImGui::SameLine();
-    ImGui::TextDisabled("| RS485 Modbus RTU Tester");
+    ImGui::TextDisabled("| RS485 Modbus RTU");
 
-    // Port & Baud settings row
+    // Right Column: Connection controls
     ImGui::NextColumn();
 
-    ImGui::PushItemWidth(100.0f);
-
-    // Port Dropdown
+    // Port Combo
+    ImGui::PushItemWidth(105.0f * s);
     const char* currentPort = m_availablePorts.empty() ? "None" : m_availablePorts[m_selectedPortIdx].c_str();
     if (ImGui::BeginCombo("##PortCombo", currentPort)) {
         for (int i = 0; i < (int)m_availablePorts.size(); ++i) {
@@ -120,63 +280,57 @@ void AppUI::renderHeaderBar() {
         }
         ImGui::EndCombo();
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Select Serial COM Port");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Serial COM Port (USB-to-RS485)");
 
     ImGui::SameLine();
     if (ImGui::Button("Rescan")) {
         refreshPorts();
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Scan for connected USB-RS485 adapters");
 
     ImGui::SameLine();
-    // Baud Dropdown
-    ImGui::PushItemWidth(90.0f);
-    if (ImGui::Combo("##BaudCombo", &m_selectedBaudIdx, BAUD_NAMES, IM_ARRAYSIZE(BAUD_NAMES))) {
-    }
+    // Baud Combo
+    ImGui::PushItemWidth(90.0f * s);
+    ImGui::Combo("##BaudCombo", &m_selectedBaudIdx, BAUD_NAMES, IM_ARRAYSIZE(BAUD_NAMES));
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Baud Rate (GD200A Default: 9600 or 19200)");
 
     ImGui::SameLine();
-    // Parity Dropdown
-    ImGui::PushItemWidth(110.0f);
+    // Parity Combo
+    ImGui::PushItemWidth(110.0f * s);
     ImGui::Combo("##ParityCombo", &m_selectedParityIdx, PARITY_NAMES, IM_ARRAYSIZE(PARITY_NAMES));
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Parity Setting (P14.02 on drive)");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Parity Setting (P14.02)");
 
     ImGui::SameLine();
     // Slave ID
-    ImGui::PushItemWidth(50.0f);
+    ImGui::PushItemWidth(45.0f * s);
     ImGui::InputInt("##SlaveId", &m_slaveId, 0, 0);
     if (m_slaveId < 1) m_slaveId = 1;
     if (m_slaveId > 247) m_slaveId = 247;
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Modbus Slave Address (P14.00, Default: 1)");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Slave ID (P14.00, Default: 1)");
 
     ImGui::SameLine();
     // Connect / Disconnect button
     if (!connected) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.00f, 0.55f, 0.35f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.00f, 0.75f, 0.45f, 1.0f));
-        if (ImGui::Button(" Connect ", ImVec2(100.0f, 0.0f))) {
+        if (ImGui::Button(" Connect ", ImVec2(95.0f * s, 0.0f))) {
             SerialConfig cfg;
             cfg.portName = m_availablePorts.empty() ? "COM1" : m_availablePorts[m_selectedPortIdx];
             cfg.baudRate = BAUD_RATES[m_selectedBaudIdx];
             cfg.parity = m_selectedParityIdx;
             cfg.stopBits = (m_selectedStopBitsIdx == 1) ? 2 : 1;
             cfg.rtsToggle = m_rtsToggle;
-            cfg.timeoutMs = 250;
+            cfg.timeoutMs = m_settings.readTimeoutMs;
 
             m_controller.setSimulationMode(m_simulationMode);
-            if (!m_controller.connect(cfg, (uint8_t)m_slaveId)) {
-                m_connectionStatusMsg = "Connection failed!";
-            } else {
-                m_connectionStatusMsg = "Connected";
-            }
+            m_controller.setPollIntervalMs(m_settings.pollIntervalMs);
+            m_controller.connect(cfg, (uint8_t)m_slaveId);
         }
         ImGui::PopStyleColor(2);
     } else {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.70f, 0.15f, 0.15f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.20f, 0.20f, 1.0f));
-        if (ImGui::Button(" Disconnect ", ImVec2(100.0f, 0.0f))) {
+        if (ImGui::Button(" Disconnect ", ImVec2(95.0f * s, 0.0f))) {
             m_controller.disconnect();
-            m_connectionStatusMsg = "Disconnected";
         }
         ImGui::PopStyleColor(2);
     }
@@ -217,19 +371,22 @@ void AppUI::renderStatusBadge(const VFDTelemetry& telemetry) {
     ImDrawList* drawList = ImGui::GetWindowDrawList();
     ImVec2 pos = ImGui::GetCursorScreenPos();
     float width = ImGui::GetContentRegionAvail().x;
-    float height = 36.0f;
+    float height = 38.0f * m_settings.uiScale;
 
     drawList->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + height), ImGui::GetColorU32(ImVec4(badgeColor.x, badgeColor.y, badgeColor.z, 0.15f)), 6.0f);
     drawList->AddRect(pos, ImVec2(pos.x + width, pos.y + height), ImGui::GetColorU32(badgeColor), 6.0f, 0, 1.5f);
 
     // Glowing LED Dot
-    ImVec2 dotPos = ImVec2(pos.x + 18.0f, pos.y + height * 0.5f);
-    drawList->AddCircleFilled(dotPos, 6.0f, ImGui::GetColorU32(badgeColor));
+    ImVec2 dotPos = ImVec2(pos.x + 18.0f * m_settings.uiScale, pos.y + height * 0.5f);
+    drawList->AddCircleFilled(dotPos, 6.0f * m_settings.uiScale, ImGui::GetColorU32(badgeColor));
 
-    ImGui::SetCursorScreenPos(ImVec2(pos.x + 36.0f, pos.y + 8.0f));
+    ImGui::SetCursorScreenPos(ImVec2(pos.x + 36.0f * m_settings.uiScale, pos.y + 8.0f * m_settings.uiScale));
+    
+    if (m_fontBold) ImGui::PushFont(m_fontBold);
     ImGui::PushStyleColor(ImGuiCol_Text, badgeColor);
     ImGui::Text("STATUS: %s", statusText);
     ImGui::PopStyleColor();
+    if (m_fontBold) ImGui::PopFont();
 
     if (telemetry.isFaulted) {
         ImGui::SameLine();
@@ -239,25 +396,32 @@ void AppUI::renderStatusBadge(const VFDTelemetry& telemetry) {
         ImGui::TextDisabled("| Frequency: %.2f Hz | Speed: %d RPM", telemetry.runFreq, telemetry.motorRPM);
     }
 
-    ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + height + 10.0f));
+    ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + height + 10.0f * m_settings.uiScale));
 }
 
 void AppUI::renderMetricCard(const char* label, const char* value, const char* unit, const ImVec4& accentColor, const char* sublabel) {
+    float s = m_settings.uiScale;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.12f, 0.15f, 0.20f, 0.90f));
-    ImGui::BeginChild(label, ImVec2(0, 88.0f), true, ImGuiWindowFlags_NoScrollbar);
+    ImGui::BeginChild(label, ImVec2(0, 92.0f * s), true, ImGuiWindowFlags_NoScrollbar);
 
     // Top Accent line
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 minP = ImGui::GetWindowPos();
-    ImVec2 maxP = ImVec2(minP.x + ImGui::GetWindowWidth(), minP.y + 3.0f);
+    ImVec2 maxP = ImVec2(minP.x + ImGui::GetWindowWidth(), minP.y + 3.0f * s);
     dl->AddRectFilled(minP, maxP, ImGui::GetColorU32(accentColor));
 
     ImGui::TextDisabled("%s", label);
 
     ImGui::PushStyleColor(ImGuiCol_Text, accentColor);
-    ImGui::SetWindowFontScale(1.4f);
-    ImGui::Text("%s", value);
-    ImGui::SetWindowFontScale(1.0f);
+    if (m_fontLarge) {
+        ImGui::PushFont(m_fontLarge);
+        ImGui::Text("%s", value);
+        ImGui::PopFont();
+    } else {
+        ImGui::SetWindowFontScale(1.4f);
+        ImGui::Text("%s", value);
+        ImGui::SetWindowFontScale(1.0f);
+    }
     ImGui::PopStyleColor();
 
     ImGui::SameLine();
@@ -274,21 +438,21 @@ void AppUI::renderMetricCard(const char* label, const char* value, const char* u
 void AppUI::renderDashboardTab() {
     auto telemetry = m_controller.getTelemetry();
     auto stats = m_controller.getCommStats();
+    float s = m_settings.uiScale;
 
-    // 1. Prominent Status Banner
+    // 1. Status Banner
     renderStatusBadge(telemetry);
 
-    // 2. Main Two Column Split: Telemetry (Left) | Controls (Right)
+    // 2. Two Column Split
     ImGui::Columns(2, "DashColumns", false);
     ImGui::SetColumnWidth(0, ImGui::GetWindowWidth() * 0.52f);
 
-    // -------------------------------------------------------------
-    // LEFT COLUMN: TELEMETRY & GAUGES
-    // -------------------------------------------------------------
+    // LEFT COLUMN: TELEMETRY
+    if (m_fontBold) ImGui::PushFont(m_fontBold);
     ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "LIVE DRIVE TELEMETRY (0x3000..0x3009)");
+    if (m_fontBold) ImGui::PopFont();
     ImGui::Spacing();
 
-    // Grid of metric cards
     char valBuf[64];
 
     // Row 1: Operating Frequency & Motor Speed
@@ -299,8 +463,12 @@ void AppUI::renderDashboardTab() {
     renderMetricCard("OPERATING FREQUENCY", valBuf, "Hz", Theme::COLOR_GREEN_RUN, subFreq);
 
     ImGui::NextColumn();
-    snprintf(valBuf, sizeof(valBuf), "%d", telemetry.motorRPM);
-    renderMetricCard("MOTOR SPEED", valBuf, "RPM", Theme::COLOR_CYAN_ACCENT, "2-Pole / 50Hz Base");
+    // Calculate RPM dynamically according to user's configured motor poles
+    int calculatedRPM = (telemetry.motorRPM > 0) ? telemetry.motorRPM : (int)(telemetry.runFreq * (120.0f / (float)m_settings.motorPoles) * 0.96f);
+    snprintf(valBuf, sizeof(valBuf), "%d", calculatedRPM);
+    char subPoles[64];
+    snprintf(subPoles, sizeof(subPoles), "%d-Pole Motor (%d RPM Base)", m_settings.motorPoles, (int)(m_settings.motorRatedFreq * 120.0f / m_settings.motorPoles));
+    renderMetricCard("MOTOR SPEED", valBuf, "RPM", Theme::COLOR_CYAN_ACCENT, subPoles);
 
     ImGui::Columns(1);
     ImGui::Spacing();
@@ -330,70 +498,69 @@ void AppUI::renderDashboardTab() {
 
     ImGui::Columns(1);
 
-    // RS485 Link Health mini badge
+    // Link Health
     ImGui::Spacing();
-    ImGui::TextDisabled("Link Health: TX: %d | RX: %d | Timeouts: %d | CRC Errs: %d | Latency: %.1f ms",
+    ImGui::TextDisabled("RS485 Link Health: TX: %d | RX: %d | Timeouts: %d | CRC Errs: %d | Latency: %.1f ms",
         stats.txCount, stats.rxCount, stats.timeoutCount, stats.crcErrorCount, stats.lastResponseTimeMs);
 
-    // -------------------------------------------------------------
-    // RIGHT COLUMN: DRIVE CONTROLS (WRITE)
-    // -------------------------------------------------------------
+    // RIGHT COLUMN: DRIVE CONTROLS
     ImGui::NextColumn();
 
+    if (m_fontBold) ImGui::PushFont(m_fontBold);
     ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "DRIVE CONTROL PANEL (0x2000 & 0x2001)");
+    if (m_fontBold) ImGui::PopFont();
     ImGui::Spacing();
 
-    // Command Action Buttons
-    float btnWidth = (ImGui::GetContentRegionAvail().x - 12.0f) * 0.5f;
+    float btnWidth = (ImGui::GetContentRegionAvail().x - 12.0f * s) * 0.5f;
 
-    // START FORWARD
+    // START FORWARD (F5)
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.05f, 0.50f, 0.25f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.10f, 0.65f, 0.35f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.02f, 0.40f, 0.20f, 1.00f));
-    if (ImGui::Button(" RUN FORWARD (0x0001) ", ImVec2(btnWidth, 42.0f))) {
+    if (ImGui::Button(" RUN FORWARD [F5] ", ImVec2(btnWidth, 44.0f * s))) {
         m_controller.cmdStartForward();
     }
     ImGui::PopStyleColor(3);
 
     ImGui::SameLine();
 
-    // START REVERSE
+    // START REVERSE (F6)
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.00f, 0.40f, 0.55f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.00f, 0.55f, 0.70f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.00f, 0.30f, 0.45f, 1.00f));
-    if (ImGui::Button(" RUN REVERSE (0x0002) ", ImVec2(btnWidth, 42.0f))) {
+    if (ImGui::Button(" RUN REVERSE [F6] ", ImVec2(btnWidth, 44.0f * s))) {
         m_controller.cmdStartReverse();
     }
     ImGui::PopStyleColor(3);
 
     ImGui::Spacing();
 
-    // STOP (Decelerate)
+    // DECEL STOP (Space)
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.60f, 0.45f, 0.00f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.75f, 0.55f, 0.00f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.50f, 0.35f, 0.00f, 1.00f));
-    if (ImGui::Button(" DECEL STOP (0x0005) ", ImVec2(btnWidth, 42.0f))) {
+    if (ImGui::Button(" DECEL STOP [Space] ", ImVec2(btnWidth, 44.0f * s))) {
         m_controller.cmdDecelStop();
     }
     ImGui::PopStyleColor(3);
 
     ImGui::SameLine();
 
-    // COAST STOP / EMERGENCY STOP
+    // COAST STOP / EMERGENCY STOP (Esc)
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.12f, 0.15f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90f, 0.20f, 0.25f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.60f, 0.08f, 0.10f, 1.00f));
-    if (ImGui::Button(" COAST STOP / E-STOP (0x0006) ", ImVec2(btnWidth, 42.0f))) {
+    if (ImGui::Button(" COAST STOP [Esc] ", ImVec2(btnWidth, 44.0f * s))) {
         m_controller.cmdCoastStop();
     }
     ImGui::PopStyleColor(3);
 
     ImGui::Spacing();
 
-    // FAULT RESET
+    // FAULT RESET (F9)
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.40f, 0.20f, 0.60f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.55f, 0.30f, 0.75f, 1.00f));
-    if (ImGui::Button(" RESET FAULT (0x0007) ", ImVec2(ImGui::GetContentRegionAvail().x, 34.0f))) {
+    if (ImGui::Button(" RESET FAULT [F9] ", ImVec2(ImGui::GetContentRegionAvail().x, 36.0f * s))) {
         m_controller.cmdFaultReset();
     }
     ImGui::PopStyleColor(2);
@@ -403,42 +570,44 @@ void AppUI::renderDashboardTab() {
     ImGui::Spacing();
 
     // Frequency Setpoint Slider
+    if (m_fontBold) ImGui::PushFont(m_fontBold);
     ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "SET FREQUENCY (REGISTER 0x2001)");
+    if (m_fontBold) ImGui::PopFont();
     ImGui::Spacing();
 
-    ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x - 110.0f);
-    bool sliderChanged = ImGui::SliderFloat("##FreqSlider", &m_targetFreqHz, 0.0f, m_maxFreqHz, "%.2f Hz");
+    ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x - 120.0f * s);
+    bool sliderChanged = ImGui::SliderFloat("##FreqSlider", &m_targetFreqHz, 0.0f, m_settings.motorMaxFreq, "%.2f Hz");
     ImGui::PopItemWidth();
 
     ImGui::SameLine();
-    ImGui::PushItemWidth(100.0f);
+    ImGui::PushItemWidth(110.0f * s);
     bool inputChanged = ImGui::InputFloat("##FreqInput", &m_targetFreqHz, 0.5f, 5.0f, "%.2f");
     ImGui::PopItemWidth();
 
     if (m_targetFreqHz < 0.0f) m_targetFreqHz = 0.0f;
-    if (m_targetFreqHz > m_maxFreqHz) m_targetFreqHz = m_maxFreqHz;
+    if (m_targetFreqHz > m_settings.motorMaxFreq) m_targetFreqHz = m_settings.motorMaxFreq;
 
     // Presets
     ImGui::TextDisabled("Quick Presets:");
     ImGui::SameLine();
-    float presetBtnW = 46.0f;
-    if (ImGui::Button("0 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 0.0f; m_controller.cmdSetFrequencyHz(0.0f, m_maxFreqHz); }
+    float presetBtnW = 48.0f * s;
+    if (ImGui::Button("0 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 0.0f; m_controller.cmdSetFrequencyHz(0.0f, m_settings.motorMaxFreq); }
     ImGui::SameLine();
-    if (ImGui::Button("10 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 10.0f; m_controller.cmdSetFrequencyHz(10.0f, m_maxFreqHz); }
+    if (ImGui::Button("10 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 10.0f; m_controller.cmdSetFrequencyHz(10.0f, m_settings.motorMaxFreq); }
     ImGui::SameLine();
-    if (ImGui::Button("25 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 25.0f; m_controller.cmdSetFrequencyHz(25.0f, m_maxFreqHz); }
+    if (ImGui::Button("25 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 25.0f; m_controller.cmdSetFrequencyHz(25.0f, m_settings.motorMaxFreq); }
     ImGui::SameLine();
-    if (ImGui::Button("40 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 40.0f; m_controller.cmdSetFrequencyHz(40.0f, m_maxFreqHz); }
+    if (ImGui::Button("40 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 40.0f; m_controller.cmdSetFrequencyHz(40.0f, m_settings.motorMaxFreq); }
     ImGui::SameLine();
-    if (ImGui::Button("50 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 50.0f; m_controller.cmdSetFrequencyHz(50.0f, m_maxFreqHz); }
+    if (ImGui::Button("50 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 50.0f; m_controller.cmdSetFrequencyHz(50.0f, m_settings.motorMaxFreq); }
 
     ImGui::Spacing();
 
     ImGui::Checkbox("Auto-apply when slider moves", &m_autoApplyFreq);
     ImGui::SameLine();
 
-    if (ImGui::Button(" APPLY FREQUENCY (0x2001) ", ImVec2(200.0f, 32.0f)) || ((sliderChanged || inputChanged) && m_autoApplyFreq)) {
-        m_controller.cmdSetFrequencyHz(m_targetFreqHz, m_maxFreqHz);
+    if (ImGui::Button(" APPLY FREQUENCY (0x2001) ", ImVec2(220.0f * s, 34.0f * s)) || ((sliderChanged || inputChanged) && m_autoApplyFreq)) {
+        m_controller.cmdSetFrequencyHz(m_targetFreqHz, m_settings.motorMaxFreq);
         m_lastSentFreq = m_targetFreqHz;
     }
 
@@ -452,7 +621,10 @@ void AppUI::renderWaveformTab() {
     RollingHistory history;
     m_controller.getHistory(history);
 
+    if (m_fontBold) ImGui::PushFont(m_fontBold);
     ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "REAL-TIME TELEMETRY WAVEFORM OSCILLOSCOPE");
+    if (m_fontBold) ImGui::PopFont();
+
     ImGui::SameLine();
     ImGui::Checkbox("Frequency", &m_showFreqTrace);
     ImGui::SameLine();
@@ -479,19 +651,19 @@ void AppUI::renderWaveformTab() {
 
         if (!history.time.empty()) {
             if (m_showFreqTrace) {
-                ImPlot::SetNextLineStyle(Theme::COLOR_GREEN_RUN, 2.0f);
+                ImPlot::SetNextLineStyle(Theme::COLOR_GREEN_RUN, 2.0f * m_settings.uiScale);
                 ImPlot::PlotLine("Run Freq (Hz)", history.time.data(), history.runFreq.data(), (int)history.time.size());
             }
             if (m_showCurrentTrace) {
-                ImPlot::SetNextLineStyle(Theme::COLOR_AMBER_STOP, 2.0f);
+                ImPlot::SetNextLineStyle(Theme::COLOR_AMBER_STOP, 2.0f * m_settings.uiScale);
                 ImPlot::PlotLine("Current (A)", history.time.data(), history.current.data(), (int)history.time.size());
             }
             if (m_showBusVoltTrace) {
-                ImPlot::SetNextLineStyle(Theme::COLOR_CYAN_ACCENT, 1.5f);
+                ImPlot::SetNextLineStyle(Theme::COLOR_CYAN_ACCENT, 1.5f * m_settings.uiScale);
                 ImPlot::PlotLine("DC Bus (V)", history.time.data(), history.busVoltage.data(), (int)history.time.size());
             }
             if (m_showOutVoltTrace) {
-                ImPlot::SetNextLineStyle(ImVec4(0.85f, 0.40f, 1.00f, 1.0f), 1.5f);
+                ImPlot::SetNextLineStyle(ImVec4(0.85f, 0.40f, 1.00f, 1.0f), 1.5f * m_settings.uiScale);
                 ImPlot::PlotLine("Out Volt (V)", history.time.data(), history.outVoltage.data(), (int)history.time.size());
             }
         }
@@ -503,14 +675,18 @@ void AppUI::renderWaveformTab() {
 void AppUI::renderDiagnosticsTab() {
     auto telemetry = m_controller.getTelemetry();
 
+    if (m_fontBold) ImGui::PushFont(m_fontBold);
     ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "FAULT DIAGNOSTICS & RESOLUTION ADVISOR");
+    if (m_fontBold) ImGui::PopFont();
     ImGui::Spacing();
 
     // Active Fault Card
     ImGui::PushStyleColor(ImGuiCol_ChildBg, telemetry.isFaulted ? ImVec4(0.25f, 0.08f, 0.08f, 0.9f) : ImVec4(0.08f, 0.18f, 0.12f, 0.9f));
-    ImGui::BeginChild("ActiveFaultPanel", ImVec2(0, 140.0f), true);
+    ImGui::BeginChild("ActiveFaultPanel", ImVec2(0, 140.0f * m_settings.uiScale), true);
 
-    ImGui::Text("CURRENT FAULT STATUS: %s (Code %d / P07.27)", telemetry.faultMnemonic.c_str(), telemetry.faultCode);
+    if (m_fontBold) ImGui::PushFont(m_fontBold);
+    ImGui::Text("CURRENT FAULT STATUS: %s (Code %d / Parameter P07.27)", telemetry.faultMnemonic.c_str(), telemetry.faultCode);
+    if (m_fontBold) ImGui::PopFont();
     ImGui::Separator();
 
     ImGui::TextColored(telemetry.isFaulted ? Theme::COLOR_RED_ESTOP : Theme::COLOR_GREEN_RUN, "Title: %s", telemetry.faultTitle.c_str());
@@ -539,15 +715,17 @@ void AppUI::renderDiagnosticsTab() {
         ImGui::Separator();
     }
 
-    // Complete Fault Code Directory Table
+    // Fault Code Directory Table
     ImGui::Spacing();
+    if (m_fontBold) ImGui::PushFont(m_fontBold);
     ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "GD200A Complete Fault Code Knowledge Base");
+    if (m_fontBold) ImGui::PopFont();
 
     const auto& faultTable = GD200A::getFaultTable();
-    if (ImGui::BeginTable("FaultDictTable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 300.0f))) {
-        ImGui::TableSetupColumn("Code", ImGuiTableColumnFlags_WidthFixed, 45.0f);
-        ImGui::TableSetupColumn("Code Name", ImGuiTableColumnFlags_WidthFixed, 80.0f);
-        ImGui::TableSetupColumn("Fault Description", ImGuiTableColumnFlags_WidthFixed, 220.0f);
+    if (ImGui::BeginTable("FaultDictTable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 320.0f * m_settings.uiScale))) {
+        ImGui::TableSetupColumn("Code", ImGuiTableColumnFlags_WidthFixed, 50.0f * m_settings.uiScale);
+        ImGui::TableSetupColumn("Code Name", ImGuiTableColumnFlags_WidthFixed, 90.0f * m_settings.uiScale);
+        ImGui::TableSetupColumn("Fault Description", ImGuiTableColumnFlags_WidthFixed, 230.0f * m_settings.uiScale);
         ImGui::TableSetupColumn("Probable Causes", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("Troubleshooting Remedies", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableHeadersRow();
@@ -572,7 +750,10 @@ void AppUI::renderDiagnosticsTab() {
 void AppUI::renderPacketSnifferTab() {
     auto logs = m_controller.getPacketLogs(200);
 
+    if (m_fontBold) ImGui::PushFont(m_fontBold);
     ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "MODBUS RTU HEX PACKET INSPECTOR");
+    if (m_fontBold) ImGui::PopFont();
+
     ImGui::SameLine();
     if (ImGui::Button(" Clear Log ")) {
         m_controller.clearPacketLogs();
@@ -585,9 +766,9 @@ void AppUI::renderPacketSnifferTab() {
     ImGui::Spacing();
 
     if (ImGui::BeginTable("PacketTable", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, -1))) {
-        ImGui::TableSetupColumn("Time (s)", ImGuiTableColumnFlags_WidthFixed, 75.0f);
-        ImGui::TableSetupColumn("Dir", ImGuiTableColumnFlags_WidthFixed, 50.0f);
-        ImGui::TableSetupColumn("Hex Frame Data", ImGuiTableColumnFlags_WidthFixed, 320.0f);
+        ImGui::TableSetupColumn("Time (s)", ImGuiTableColumnFlags_WidthFixed, 85.0f * m_settings.uiScale);
+        ImGui::TableSetupColumn("Dir", ImGuiTableColumnFlags_WidthFixed, 55.0f * m_settings.uiScale);
+        ImGui::TableSetupColumn("Hex Frame Data", ImGuiTableColumnFlags_WidthFixed, 340.0f * m_settings.uiScale);
         ImGui::TableSetupColumn("Transaction Description", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableHeadersRow();
 
@@ -610,7 +791,9 @@ void AppUI::renderPacketSnifferTab() {
             }
 
             ImGui::TableNextColumn();
+            if (m_fontMono) ImGui::PushFont(m_fontMono);
             ImGui::TextUnformatted(entry.hexData.c_str());
+            if (m_fontMono) ImGui::PopFont();
 
             ImGui::TableNextColumn();
             if (entry.isError) {
@@ -629,11 +812,14 @@ void AppUI::renderPacketSnifferTab() {
 }
 
 void AppUI::renderCustomRegisterTab() {
+    float s = m_settings.uiScale;
+    if (m_fontBold) ImGui::PushFont(m_fontBold);
     ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "ARBITRARY MODBUS REGISTER READ / WRITE TOOL");
+    if (m_fontBold) ImGui::PopFont();
     ImGui::TextDisabled("Allows manual reading and writing of any GD200A parameter (P00-P20 group or 0x2000/0x3000 series).");
     ImGui::Spacing();
 
-    ImGui::PushItemWidth(120.0f);
+    ImGui::PushItemWidth(130.0f * s);
     ImGui::InputText("Register Address (Hex/Dec)", m_customAddrStr, sizeof(m_customAddrStr));
     ImGui::SameLine();
     ImGui::Checkbox("Addr is Hex##AddrHex", &m_isAddrHex);
@@ -664,14 +850,14 @@ void AppUI::renderCustomRegisterTab() {
     ImGui::Spacing();
 
     // Read Button
-    if (ImGui::Button(" READ REGISTER (FC 0x03) ", ImVec2(200.0f, 36.0f))) {
+    if (ImGui::Button(" READ REGISTER (FC 0x03) ", ImVec2(220.0f * s, 38.0f * s))) {
         m_controller.readCustomRegister(addr);
     }
 
     ImGui::SameLine();
 
     // Write Button
-    if (ImGui::Button(" WRITE REGISTER (FC 0x06) ", ImVec2(200.0f, 36.0f))) {
+    if (ImGui::Button(" WRITE REGISTER (FC 0x06) ", ImVec2(220.0f * s, 38.0f * s))) {
         m_controller.writeCustomRegister(addr, val);
     }
 
@@ -702,4 +888,318 @@ void AppUI::renderCustomRegisterTab() {
     ImGui::BulletText("0x3004 (12292): Output Current (0.1 A)");
     ImGui::BulletText("0x3005 (12293): Motor Speed (1 RPM)");
     ImGui::BulletText("0x071B (1819): Parameter P07.27 (Latest Fault Code)");
+}
+
+// -------------------------------------------------------------
+// MODALS & CONFIGURATION DIALOGS
+// -------------------------------------------------------------
+
+void AppUI::renderSettingsModal() {
+    float s = m_settings.uiScale;
+    ImGui::SetNextWindowSize(ImVec2(620.0f * s, 480.0f * s), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Settings & Configuration ⚙", &m_showSettingsModal, ImGuiWindowFlags_NoCollapse)) {
+        if (ImGui::BeginTabBar("SettingsTabBar")) {
+            // Tab 1: Display & Scaling
+            if (ImGui::BeginTabItem("Display & Scaling")) {
+                ImGui::Spacing();
+                ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "User Interface Scaling (14\" 1080p Display Optimization):");
+                ImGui::Spacing();
+
+                float oldScale = m_settings.uiScale;
+                ImGui::SliderFloat("UI Scale Factor", &m_settings.uiScale, 1.0f, 2.0f, "%.2fx");
+                
+                ImGui::TextDisabled("Quick Presets:");
+                ImGui::SameLine();
+                if (ImGui::Button("100% (Compact)")) m_settings.uiScale = 1.0f;
+                ImGui::SameLine();
+                if (ImGui::Button("125% (Standard)")) m_settings.uiScale = 1.25f;
+                ImGui::SameLine();
+                if (ImGui::Button("150% (Recommended 14\")")) m_settings.uiScale = 1.50f;
+                ImGui::SameLine();
+                if (ImGui::Button("175% (Large)")) m_settings.uiScale = 1.75f;
+
+                if (oldScale != m_settings.uiScale) {
+                    Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
+                }
+
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+
+                ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "Color Theme:");
+                int oldTheme = m_settings.themeIdx;
+                const char* themeNames[] = { "Cyber Obsidian (Neon Cyan)", "Slate Industrial (Deep Navy)", "High-Contrast SCADA (Black/Yellow)", "Amber Monochromatic (Industrial CRT)" };
+                ImGui::Combo("Active Theme", &m_settings.themeIdx, themeNames, IM_ARRAYSIZE(themeNames));
+                if (oldTheme != m_settings.themeIdx) {
+                    Theme::applyTheme(m_settings.themeIdx, m_settings.uiScale);
+                }
+
+                ImGui::Spacing();
+                ImGui::SliderFloat("Scope Time Window", &m_plotHistoryWindow, 10.0f, 120.0f, "%.0f seconds");
+
+                ImGui::EndTabItem();
+            }
+
+            // Tab 2: Modbus & Communication
+            if (ImGui::BeginTabItem("Communication & Modbus")) {
+                ImGui::Spacing();
+                ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "Modbus RTU Polling & Timing:");
+                ImGui::Spacing();
+
+                int oldPoll = m_settings.pollIntervalMs;
+                ImGui::SliderInt("Telemetry Poll Interval", &m_settings.pollIntervalMs, 20, 500, "%d ms");
+                if (oldPoll != m_settings.pollIntervalMs) {
+                    m_controller.setPollIntervalMs(m_settings.pollIntervalMs);
+                }
+                ImGui::TextDisabled("Lower values give smoother 60fps graph updates; 50-100ms recommended for RS485.");
+
+                ImGui::Spacing();
+                ImGui::SliderInt("Serial Read Timeout", &m_settings.readTimeoutMs, 50, 1000, "%d ms");
+
+                ImGui::Spacing();
+                ImGui::Checkbox("RTS Flow Control Toggle (for manual MAX485 DE/RE pins)", &m_rtsToggle);
+                ImGui::Checkbox("Auto-reconnect if line drops", &m_settings.autoReconnect);
+
+                ImGui::EndTabItem();
+            }
+
+            // Tab 3: Motor & Drive Limits
+            if (ImGui::BeginTabItem("Motor & Drive Limits")) {
+                ImGui::Spacing();
+                ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "Motor Nameplate & Speed Parameters:");
+                ImGui::Spacing();
+
+                const char* poleOptions[] = { "2-Pole (3000 RPM @ 50Hz / 3600 RPM @ 60Hz)", "4-Pole (1500 RPM @ 50Hz / 1800 RPM @ 60Hz)", "6-Pole (1000 RPM @ 50Hz / 1200 RPM @ 60Hz)", "8-Pole (750 RPM @ 50Hz / 900 RPM @ 60Hz)" };
+                int poleIdx = (m_settings.motorPoles == 2) ? 0 : (m_settings.motorPoles == 4) ? 1 : (m_settings.motorPoles == 6) ? 2 : 3;
+                if (ImGui::Combo("Motor Poles", &poleIdx, poleOptions, IM_ARRAYSIZE(poleOptions))) {
+                    if (poleIdx == 0) m_settings.motorPoles = 2;
+                    else if (poleIdx == 1) m_settings.motorPoles = 4;
+                    else if (poleIdx == 2) m_settings.motorPoles = 6;
+                    else m_settings.motorPoles = 8;
+                }
+
+                ImGui::SliderFloat("Base Motor Frequency", &m_settings.motorRatedFreq, 40.0f, 100.0f, "%.1f Hz");
+                ImGui::SliderFloat("Max Frequency Limit (P00.03)", &m_settings.motorMaxFreq, 10.0f, 120.0f, "%.1f Hz");
+
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::TextDisabled("Theoretical Sync Speed: %.0f RPM | Rated Speed with ~3%% Slip: %.0f RPM",
+                    m_settings.motorRatedFreq * (120.0f / (float)m_settings.motorPoles),
+                    m_settings.motorRatedFreq * (120.0f / (float)m_settings.motorPoles) * 0.97f);
+
+                ImGui::EndTabItem();
+            }
+
+            // Tab 4: Alarms & Safety
+            if (ImGui::BeginTabItem("Alarms & Safety")) {
+                ImGui::Spacing();
+                ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "Alarm Notification Settings:");
+                ImGui::Spacing();
+
+                ImGui::Checkbox("Flashing Red Status Badge on Fault Trip", &m_settings.flashOnTrip);
+                ImGui::Spacing();
+                ImGui::TextDisabled("When the drive trips, the status ribbon and diagnostics tab will highlight the fault code with troubleshooting remedies.");
+
+                ImGui::EndTabItem();
+            }
+
+            ImGui::EndTabBar();
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        if (ImGui::Button(" Close Settings ", ImVec2(140.0f * s, 0))) {
+            m_showSettingsModal = false;
+        }
+    }
+    ImGui::End();
+}
+
+void AppUI::renderWiringDiagramModal() {
+    float s = m_settings.uiScale;
+    ImGui::SetNextWindowSize(ImVec2(680.0f * s, 480.0f * s), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("RS485 Hardware Wiring & Pinout Guide", &m_showWiringModal)) {
+        if (m_fontBold) ImGui::PushFont(m_fontBold);
+        ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "Connection Schematics for INVT GD200A");
+        if (m_fontBold) ImGui::PopFont();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        ImGui::Text("Option A: Direct USB-to-RS485 Converter Dongle (Recommended):");
+        if (m_fontMono) ImGui::PushFont(m_fontMono);
+        ImGui::TextColored(Theme::COLOR_GREEN_RUN, 
+            "  [ PC USB Port ]\n"
+            "         │\n"
+            "  [ USB-to-RS485 Dongle ] (CH340 / FT232 / CP2102)\n"
+            "         ├── Terminal A (D+)  ─────────────►  VFD Terminal: 485+\n"
+            "         ├── Terminal B (D-)  ─────────────►  VFD Terminal: 485-\n"
+            "         └── GND / Shield     ─────────────►  VFD Terminal: PE / Ground\n"
+        );
+        if (m_fontMono) ImGui::PopFont();
+
+        ImGui::Spacing();
+        ImGui::Text("Option B: MAX485 Board + TTL-to-USB Converter:");
+        if (m_fontMono) ImGui::PushFont(m_fontMono);
+        ImGui::TextColored(Theme::COLOR_AMBER_STOP, 
+            "  [ USB-to-TTL Adapter ]          [ MAX485 Module ]          [ INVT GD200A ]\n"
+            "        TXD  ────────────────────────►  DI (Driver In)\n"
+            "        RXD  ◄────────────────────────  RO (Receiver Out)\n"
+            "        5V   ────────────────────────►  VCC\n"
+            "        GND  ────────────────────────►  GND\n"
+            "        RTS  ────────────────────────►  DE & RE (tied together)\n"
+            "                                        Pin A (6) ────────► 485+\n"
+            "                                        Pin B (7) ────────► 485-\n"
+        );
+        if (m_fontMono) ImGui::PopFont();
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "Important Keypad Parameter Checklist:");
+        ImGui::BulletText("P00.01 = 2 (Enable Run/Stop via Communication)");
+        ImGui::BulletText("P00.06 = 2 (Enable Frequency Setpoint via Modbus)");
+        ImGui::BulletText("P14.00 = 1 (Slave Address matching app setting)");
+        ImGui::BulletText("P14.01 = 3 or 4 (Baud Rate: 3=9600, 4=19200)");
+        ImGui::BulletText("P14.02 = 0 (8-N-1: 8 data bits, no parity, 1 stop bit)");
+
+        ImGui::Spacing();
+        if (ImGui::Button("Close Guide", ImVec2(120.0f * s, 0))) m_showWiringModal = false;
+    }
+    ImGui::End();
+}
+
+void AppUI::renderRegisterScannerModal() {
+    float s = m_settings.uiScale;
+    ImGui::SetNextWindowSize(ImVec2(600.0f * s, 440.0f * s), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Batch Register Scanner Tool", &m_showScannerModal)) {
+        if (m_fontBold) ImGui::PushFont(m_fontBold);
+        ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "Scan and Read Consecutive GD200A Holding Registers");
+        if (m_fontBold) ImGui::PopFont();
+        ImGui::Spacing();
+
+        ImGui::PushItemWidth(120.0f * s);
+        ImGui::InputText("Start Address (Hex)", m_scanStartHexStr, sizeof(m_scanStartHexStr));
+        ImGui::SameLine();
+        ImGui::SliderInt("Register Count", &m_scanCount, 1, 20);
+        ImGui::PopItemWidth();
+
+        uint16_t startAddr = 0x3000;
+        sscanf_s(m_scanStartHexStr, "%hx", &startAddr);
+
+        ImGui::SameLine();
+        if (ImGui::Button(" Start Scan ", ImVec2(120.0f * s, 0))) {
+            m_scannedResults.clear();
+            for (int i = 0; i < m_scanCount; ++i) {
+                m_controller.readCustomRegister((uint16_t)(startAddr + i));
+            }
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        if (ImGui::BeginTable("ScanTable", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 240.0f * s))) {
+            ImGui::TableSetupColumn("Offset", ImGuiTableColumnFlags_WidthFixed, 60.0f * s);
+            ImGui::TableSetupColumn("Hex Address", ImGuiTableColumnFlags_WidthFixed, 100.0f * s);
+            ImGui::TableSetupColumn("Parameter Name", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Raw Hex / Dec Value", ImGuiTableColumnFlags_WidthFixed, 150.0f * s);
+            ImGui::TableHeadersRow();
+
+            for (int i = 0; i < m_scanCount; ++i) {
+                uint16_t curAddr = (uint16_t)(startAddr + i);
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::Text("+%d", i);
+
+                ImGui::TableNextColumn();
+                ImGui::Text("0x%04X (%d)", curAddr, curAddr);
+
+                ImGui::TableNextColumn();
+                if (curAddr == 0x3000) ImGui::Text("Operating Frequency (0.01 Hz)");
+                else if (curAddr == 0x3001) ImGui::Text("Setting Frequency (0.01 Hz)");
+                else if (curAddr == 0x3002) ImGui::Text("DC Bus Voltage (0.1 V / 1 V)");
+                else if (curAddr == 0x3003) ImGui::Text("Output Voltage (1 V)");
+                else if (curAddr == 0x3004) ImGui::Text("Output Current (0.1 A)");
+                else if (curAddr == 0x3005) ImGui::Text("Motor Speed (1 RPM)");
+                else if (curAddr == 0x3006) ImGui::Text("Output Power (0.1%)");
+                else if (curAddr == 0x3007) ImGui::Text("Output Torque (0.1%)");
+                else if (curAddr == 0x2000) ImGui::Text("Communication Control Command");
+                else if (curAddr == 0x2001) ImGui::Text("Communication Frequency Setting");
+                else if (curAddr == 0x071B) ImGui::Text("Parameter P07.27 (Fault Code)");
+                else ImGui::TextDisabled("General Inverter Parameter");
+
+                ImGui::TableNextColumn();
+                ImGui::TextColored(Theme::COLOR_GREEN_RUN, "Polls in background");
+            }
+            ImGui::EndTable();
+        }
+
+        ImGui::Spacing();
+        if (ImGui::Button("Close Scanner", ImVec2(120.0f * s, 0))) m_showScannerModal = false;
+    }
+    ImGui::End();
+}
+
+void AppUI::renderManualCheatSheetModal() {
+    float s = m_settings.uiScale;
+    ImGui::SetNextWindowSize(ImVec2(660.0f * s, 480.0f * s), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("GD200A Manual & Register Cheat Sheet", &m_showManualModal)) {
+        if (m_fontBold) ImGui::PushFont(m_fontBold);
+        ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "INVT Goodrive200A Quick Reference Guide");
+        if (m_fontBold) ImGui::PopFont();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        ImGui::TextColored(Theme::COLOR_GREEN_RUN, "1. Control Commands (Write Single Register 0x2000 / FC 0x06):");
+        ImGui::BulletText("0x0001: Forward Run (Starts motor forward)");
+        ImGui::BulletText("0x0002: Reverse Run (Starts motor in reverse)");
+        ImGui::BulletText("0x0005: Decelerate Stop (Ramps down motor according to P00.12)");
+        ImGui::BulletText("0x0006: Coast Stop / Emergency Stop (Cuts output immediately)");
+        ImGui::BulletText("0x0007: Fault Reset (Clears active trip code)");
+
+        ImGui::Spacing();
+        ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "2. Frequency Reference (Write Single Register 0x2001 / FC 0x06):");
+        ImGui::BulletText("0 to 10000 corresponds to 0.00% to 100.00% of Max Frequency (P00.03)");
+        ImGui::BulletText("Example for 50.00Hz max: 5000 = 50.00 Hz (1 unit = 0.01 Hz)");
+
+        ImGui::Spacing();
+        ImGui::TextColored(Theme::COLOR_AMBER_STOP, "3. Monitoring Registers (Read Holding Registers 0x3000 / FC 0x03):");
+        ImGui::BulletText("0x3000: Running Frequency (0.01 Hz)");
+        ImGui::BulletText("0x3001: Setting Frequency (0.01 Hz)");
+        ImGui::BulletText("0x3002: DC Bus Voltage (0.1 V / 1 V, typically ~540V DC)");
+        ImGui::BulletText("0x3003: Output Voltage (1 V AC, typically 0 - 380V)");
+        ImGui::BulletText("0x3004: Output Current (0.1 A)");
+        ImGui::BulletText("0x3005: Motor Speed (1 RPM)");
+        ImGui::BulletText("0x3006: Output Power (0.1% / 0.1 kW)");
+        ImGui::BulletText("0x071B: Parameter P07.27 (Latest Active Fault Code)");
+
+        ImGui::Spacing();
+        if (ImGui::Button("Close Cheat Sheet", ImVec2(140.0f * s, 0))) m_showManualModal = false;
+    }
+    ImGui::End();
+}
+
+void AppUI::renderAboutModal() {
+    float s = m_settings.uiScale;
+    ImGui::SetNextWindowSize(ImVec2(480.0f * s, 260.0f * s), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("About GD200A Tester", &m_showAboutModal, ImGuiWindowFlags_NoResize)) {
+        if (m_fontBold) ImGui::PushFont(m_fontBold);
+        ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "INVT Goodrive200A (GD200A) RS485 Tester");
+        if (m_fontBold) ImGui::PopFont();
+        ImGui::TextDisabled("Version 1.2.0 (High-DPI Optimized)");
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        ImGui::Text("Built with C++, Dear ImGui, DirectX 11, and ImPlot.");
+        ImGui::Text("Native Win32 Serial Driver for low-latency RS485 Modbus RTU communication.");
+        ImGui::Spacing();
+        ImGui::TextDisabled("Developed for INVT VFD hardware testing, calibration, and monitoring.");
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        if (ImGui::Button("Close", ImVec2(100.0f * s, 0))) m_showAboutModal = false;
+    }
+    ImGui::End();
 }

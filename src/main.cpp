@@ -43,7 +43,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         wc.lpszClassName, 
         L"INVT GD200A RS485 Modbus RTU Tester & Monitor", 
         WS_OVERLAPPEDWINDOW, 
-        100, 100, 1280, 800, 
+        80, 60, 1360, 840, 
         nullptr, nullptr, wc.hInstance, nullptr
     );
 
@@ -70,12 +70,42 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     ImGuiIO& io = ImGui::GetIO(); (void)io;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 
+    // Load High-DPI Windows TrueType Fonts
+    ImFontConfig fontConfig;
+    fontConfig.OversampleH = 2;
+    fontConfig.OversampleV = 2;
+    fontConfig.PixelSnapH = true;
+
+    ImFont* fontRegular = nullptr;
+    ImFont* fontBold = nullptr;
+    ImFont* fontLarge = nullptr;
+    ImFont* fontMono = nullptr;
+
+    const char* segoePath = "C:\\Windows\\Fonts\\segoeui.ttf";
+    const char* segoeBoldPath = "C:\\Windows\\Fonts\\segoeuib.ttf";
+    const char* consolaPath = "C:\\Windows\\Fonts\\consola.ttf";
+
+    if (GetFileAttributesA(segoePath) != INVALID_FILE_ATTRIBUTES) {
+        fontRegular = io.Fonts->AddFontFromFileTTF(segoePath, 16.5f, &fontConfig);
+    }
+    if (GetFileAttributesA(segoeBoldPath) != INVALID_FILE_ATTRIBUTES) {
+        fontBold = io.Fonts->AddFontFromFileTTF(segoeBoldPath, 17.5f, &fontConfig);
+        fontLarge = io.Fonts->AddFontFromFileTTF(segoeBoldPath, 26.0f, &fontConfig);
+    }
+    if (GetFileAttributesA(consolaPath) != INVALID_FILE_ATTRIBUTES) {
+        fontMono = io.Fonts->AddFontFromFileTTF(consolaPath, 15.0f, &fontConfig);
+    }
+    if (!fontRegular) {
+        fontRegular = io.Fonts->AddFontDefault();
+    }
+
     // Setup Platform/Renderer backends
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
 
     // Initialize Application UI
     AppUI app;
+    app.setFonts(fontRegular, fontBold, fontLarge, fontMono);
     app.init();
 
     // Main loop

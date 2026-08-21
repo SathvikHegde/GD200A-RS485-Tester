@@ -29,6 +29,7 @@ public:
     void render();
     void refreshPorts();
     void applyScale(float scale);
+    void updateScaleIfNeeded();
 
 private:
     void renderMainMenuBar();
@@ -52,6 +53,7 @@ private:
 
     VFDController m_controller;
     AppSettings m_settings;
+    float m_appliedScale = 1.25f;
 
     // Font references
     ImFont* m_fontRegular = nullptr;

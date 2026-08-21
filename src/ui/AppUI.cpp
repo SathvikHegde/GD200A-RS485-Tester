@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <algorithm>
 #include <fstream>
+#include <cmath>
 
 static const int BAUD_RATES[] = { 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200 };
 static const char* BAUD_NAMES[] = { "1200", "2400", "4800", "9600", "19200", "38400", "57600", "115200" };
@@ -32,12 +33,20 @@ void AppUI::applyScale(float scale) {
     if (scale < 0.75f) scale = 0.75f;
     if (scale > 2.50f) scale = 2.50f;
     m_settings.uiScale = scale;
-    ImGui::GetIO().FontGlobalScale = scale;
-    Theme::applyTheme(m_settings.themeIdx, scale);
+}
+
+void AppUI::updateScaleIfNeeded() {
+    if (std::abs(m_appliedScale - m_settings.uiScale) > 0.005f) {
+        m_appliedScale = m_settings.uiScale;
+        ImGui::GetIO().FontGlobalScale = m_appliedScale;
+        Theme::applyTheme(m_settings.themeIdx, m_appliedScale);
+    }
 }
 
 void AppUI::init() {
-    applyScale(m_settings.uiScale);
+    m_appliedScale = m_settings.uiScale;
+    ImGui::GetIO().FontGlobalScale = m_appliedScale;
+    Theme::applyTheme(m_settings.themeIdx, m_appliedScale);
     refreshPorts();
 }
 
@@ -73,6 +82,8 @@ void AppUI::handleShortcuts() {
 }
 
 void AppUI::render() {
+    // Safely apply pending scale changes before drawing widgets
+    updateScaleIfNeeded();
     handleShortcuts();
 
     // 1. Top Menu Bar
@@ -221,15 +232,28 @@ void AppUI::renderMainMenuBar() {
             ImGui::EndMenu();
         }
 
-        // Live text scale slider directly on the top menu bar (dynamically positioned)
-        float sliderAreaW = ImGui::GetFontSize() * 19.0f;
+        // Live text scale slider + Stepper buttons directly on top bar
+        float sliderAreaW = ImGui::GetFontSize() * 21.0f;
         ImGui::SameLine((std::max)(ImGui::GetCursorPosX(), ImGui::GetWindowWidth() - sliderAreaW));
+        
         ImGui::TextDisabled("Scale:");
         ImGui::SameLine();
-        ImGui::PushItemWidth(ImGui::GetFontSize() * 5.8f);
-        if (ImGui::SliderFloat("##TopScaleSlider", &m_settings.uiScale, 0.75f, 2.50f, "%.2fx")) {
-            applyScale(m_settings.uiScale);
+        if (ImGui::SmallButton("-##ScaleMinus")) {
+            applyScale(m_settings.uiScale - 0.10f);
         }
+        ImGui::SameLine();
+        ImGui::Text("%.2fx", m_settings.uiScale);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("+##ScalePlus")) {
+            applyScale(m_settings.uiScale + 0.10f);
+        }
+        ImGui::SameLine();
+        ImGui::PushItemWidth(ImGui::GetFontSize() * 4.5f);
+        float tempScale = m_settings.uiScale;
+        if (ImGui::SliderFloat("##TopScaleSlider", &tempScale, 0.75f, 2.50f, "")) {
+            applyScale(tempScale);
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Adjust Font & UI Scaling (0.75x to 2.50x)");
         ImGui::PopItemWidth();
 
         ImGui::SameLine();
@@ -449,179 +473,192 @@ void AppUI::renderDashboardTab() {
     // 1. Status Banner
     renderStatusBadge(telemetry);
 
-    // 2. Two Column Split
-    ImGui::Columns(2, "DashColumns", false);
-    ImGui::SetColumnWidth(0, ImGui::GetWindowWidth() * 0.52f);
+    // 2. Main 2-Panel Layout: Left = Telemetry (52%), Right = Controls (48%)
+    if (ImGui::BeginTable("MainDashboardSplit", 2, ImGuiTableFlags_None)) {
+        ImGui::TableSetupColumn("TelemetryCol", ImGuiTableColumnFlags_WidthStretch, 0.52f);
+        ImGui::TableSetupColumn("ControlsCol", ImGuiTableColumnFlags_WidthStretch, 0.48f);
 
-    // LEFT COLUMN: TELEMETRY
-    if (m_fontBold) ImGui::PushFont(m_fontBold);
-    ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "LIVE DRIVE TELEMETRY (0x3000..0x3009)");
-    if (m_fontBold) ImGui::PopFont();
-    ImGui::Spacing();
+        ImGui::TableNextRow();
 
-    char valBuf[64];
+        // -------------------------------------------------------------
+        // LEFT COLUMN: TELEMETRY
+        // -------------------------------------------------------------
+        ImGui::TableNextColumn();
 
-    // Row 1: Operating Frequency & Motor Speed
-    ImGui::Columns(2, "Row1Cols", false);
-    snprintf(valBuf, sizeof(valBuf), "%.2f", telemetry.runFreq);
-    char subFreq[64];
-    snprintf(subFreq, sizeof(subFreq), "Set: %.2f Hz", telemetry.setFreq);
-    renderMetricCard("OPERATING FREQUENCY", valBuf, "Hz", Theme::COLOR_GREEN_RUN, subFreq);
+        if (m_fontBold) ImGui::PushFont(m_fontBold);
+        ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "LIVE DRIVE TELEMETRY (0x3000..0x3009)");
+        if (m_fontBold) ImGui::PopFont();
+        ImGui::Spacing();
 
-    ImGui::NextColumn();
-    int calculatedRPM = (telemetry.motorRPM > 0) ? telemetry.motorRPM : (int)(telemetry.runFreq * (120.0f / (float)m_settings.motorPoles) * 0.96f);
-    snprintf(valBuf, sizeof(valBuf), "%d", calculatedRPM);
-    char subPoles[64];
-    snprintf(subPoles, sizeof(subPoles), "%d-Pole Motor (%d RPM Base)", m_settings.motorPoles, (int)(m_settings.motorRatedFreq * 120.0f / m_settings.motorPoles));
-    renderMetricCard("MOTOR SPEED", valBuf, "RPM", Theme::COLOR_CYAN_ACCENT, subPoles);
+        char valBuf[64];
 
-    ImGui::Columns(1);
-    ImGui::Spacing();
+        // 2x3 Grid of Telemetry Cards using a nested Table
+        if (ImGui::BeginTable("TelemetryGrid", 2, ImGuiTableFlags_None)) {
+            ImGui::TableSetupColumn("GridCol1", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("GridCol2", ImGuiTableColumnFlags_WidthStretch);
 
-    // Row 2: Current & Output Voltage
-    ImGui::Columns(2, "Row2Cols", false);
-    snprintf(valBuf, sizeof(valBuf), "%.1f", telemetry.outputCurrent);
-    renderMetricCard("OUTPUT CURRENT", valBuf, "A", Theme::COLOR_AMBER_STOP, "Motor Phase Current");
+            // Row 1: Operating Frequency & Motor Speed
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            snprintf(valBuf, sizeof(valBuf), "%.2f", telemetry.runFreq);
+            char subFreq[64];
+            snprintf(subFreq, sizeof(subFreq), "Set: %.2f Hz", telemetry.setFreq);
+            renderMetricCard("OPERATING FREQUENCY", valBuf, "Hz", Theme::COLOR_GREEN_RUN, subFreq);
 
-    ImGui::NextColumn();
-    snprintf(valBuf, sizeof(valBuf), "%.0f", telemetry.outputVoltage);
-    renderMetricCard("OUTPUT VOLTAGE", valBuf, "V AC", ImVec4(0.85f, 0.40f, 1.00f, 1.0f), "V/f Inverter Output");
+            ImGui::TableNextColumn();
+            int calculatedRPM = (telemetry.motorRPM > 0) ? telemetry.motorRPM : (int)(telemetry.runFreq * (120.0f / (float)m_settings.motorPoles) * 0.96f);
+            snprintf(valBuf, sizeof(valBuf), "%d", calculatedRPM);
+            char subPoles[64];
+            snprintf(subPoles, sizeof(subPoles), "%d-Pole Motor (%d RPM Base)", m_settings.motorPoles, (int)(m_settings.motorRatedFreq * 120.0f / m_settings.motorPoles));
+            renderMetricCard("MOTOR SPEED", valBuf, "RPM", Theme::COLOR_CYAN_ACCENT, subPoles);
 
-    ImGui::Columns(1);
-    ImGui::Spacing();
+            // Row 2: Current & Output Voltage
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            snprintf(valBuf, sizeof(valBuf), "%.1f", telemetry.outputCurrent);
+            renderMetricCard("OUTPUT CURRENT", valBuf, "A", Theme::COLOR_AMBER_STOP, "Motor Phase Current");
 
-    // Row 3: DC Bus Voltage & Power
-    ImGui::Columns(2, "Row3Cols", false);
-    snprintf(valBuf, sizeof(valBuf), "%.1f", telemetry.busVoltage);
-    renderMetricCard("DC BUS VOLTAGE", valBuf, "V DC", ImVec4(0.20f, 0.80f, 1.00f, 1.0f), "Capacitor Bank (~540V)");
+            ImGui::TableNextColumn();
+            snprintf(valBuf, sizeof(valBuf), "%.0f", telemetry.outputVoltage);
+            renderMetricCard("OUTPUT VOLTAGE", valBuf, "V AC", ImVec4(0.85f, 0.40f, 1.00f, 1.0f), "V/f Inverter Output");
 
-    ImGui::NextColumn();
-    snprintf(valBuf, sizeof(valBuf), "%.2f", telemetry.outputPower);
-    char subTorque[64];
-    snprintf(subTorque, sizeof(subTorque), "Torque: %.1f %%", telemetry.outputTorque);
-    renderMetricCard("OUTPUT POWER", valBuf, "kW", Theme::COLOR_GREEN_RUN, subTorque);
+            // Row 3: DC Bus Voltage & Power
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            snprintf(valBuf, sizeof(valBuf), "%.1f", telemetry.busVoltage);
+            renderMetricCard("DC BUS VOLTAGE", valBuf, "V DC", ImVec4(0.20f, 0.80f, 1.00f, 1.0f), "Capacitor Bank (~540V)");
 
-    ImGui::Columns(1);
+            ImGui::TableNextColumn();
+            snprintf(valBuf, sizeof(valBuf), "%.2f", telemetry.outputPower);
+            char subTorque[64];
+            snprintf(subTorque, sizeof(subTorque), "Torque: %.1f %%", telemetry.outputTorque);
+            renderMetricCard("OUTPUT POWER", valBuf, "kW", Theme::COLOR_GREEN_RUN, subTorque);
 
-    // Link Health
-    ImGui::Spacing();
-    ImGui::TextDisabled("RS485 Link: TX: %d | RX: %d | Timeouts: %d | CRC Errs: %d | Latency: %.1f ms",
-        stats.txCount, stats.rxCount, stats.timeoutCount, stats.crcErrorCount, stats.lastResponseTimeMs);
+            ImGui::EndTable();
+        }
 
-    // RIGHT COLUMN: DRIVE CONTROLS
-    ImGui::NextColumn();
+        // Link Health text
+        ImGui::Spacing();
+        ImGui::TextDisabled("RS485 Link: TX: %d | RX: %d | Timeouts: %d | CRC Errs: %d | Latency: %.1f ms",
+            stats.txCount, stats.rxCount, stats.timeoutCount, stats.crcErrorCount, stats.lastResponseTimeMs);
 
-    if (m_fontBold) ImGui::PushFont(m_fontBold);
-    ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "DRIVE CONTROL PANEL (0x2000 & 0x2001)");
-    if (m_fontBold) ImGui::PopFont();
-    ImGui::Spacing();
+        // -------------------------------------------------------------
+        // RIGHT COLUMN: DRIVE CONTROLS (WRITE)
+        // -------------------------------------------------------------
+        ImGui::TableNextColumn();
 
-    float btnWidth = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-    float btnHeight = ImGui::GetFrameHeight() * 1.55f;
+        if (m_fontBold) ImGui::PushFont(m_fontBold);
+        ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "DRIVE CONTROL PANEL (0x2000 & 0x2001)");
+        if (m_fontBold) ImGui::PopFont();
+        ImGui::Spacing();
 
-    // START FORWARD (F5)
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.05f, 0.50f, 0.25f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.10f, 0.65f, 0.35f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.02f, 0.40f, 0.20f, 1.00f));
-    if (ImGui::Button(" RUN FORWARD [F5] ", ImVec2(btnWidth, btnHeight))) {
-        m_controller.cmdStartForward();
+        float btnWidth = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        float btnHeight = ImGui::GetFrameHeight() * 1.55f;
+
+        // START FORWARD (F5)
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.05f, 0.50f, 0.25f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.10f, 0.65f, 0.35f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.02f, 0.40f, 0.20f, 1.00f));
+        if (ImGui::Button(" RUN FORWARD [F5] ", ImVec2(btnWidth, btnHeight))) {
+            m_controller.cmdStartForward();
+        }
+        ImGui::PopStyleColor(3);
+
+        ImGui::SameLine();
+
+        // START REVERSE (F6)
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.00f, 0.40f, 0.55f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.00f, 0.55f, 0.70f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.00f, 0.30f, 0.45f, 1.00f));
+        if (ImGui::Button(" RUN REVERSE [F6] ", ImVec2(btnWidth, btnHeight))) {
+            m_controller.cmdStartReverse();
+        }
+        ImGui::PopStyleColor(3);
+
+        ImGui::Spacing();
+
+        // DECEL STOP (Space)
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.60f, 0.45f, 0.00f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.75f, 0.55f, 0.00f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.50f, 0.35f, 0.00f, 1.00f));
+        if (ImGui::Button(" DECEL STOP [Space] ", ImVec2(btnWidth, btnHeight))) {
+            m_controller.cmdDecelStop();
+        }
+        ImGui::PopStyleColor(3);
+
+        ImGui::SameLine();
+
+        // COAST STOP / EMERGENCY STOP (Esc)
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.12f, 0.15f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90f, 0.20f, 0.25f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.60f, 0.08f, 0.10f, 1.00f));
+        if (ImGui::Button(" COAST STOP [Esc] ", ImVec2(btnWidth, btnHeight))) {
+            m_controller.cmdCoastStop();
+        }
+        ImGui::PopStyleColor(3);
+
+        ImGui::Spacing();
+
+        // FAULT RESET (F9)
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.40f, 0.20f, 0.60f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.55f, 0.30f, 0.75f, 1.00f));
+        if (ImGui::Button(" RESET FAULT [F9] ", ImVec2(ImGui::GetContentRegionAvail().x, btnHeight * 0.9f))) {
+            m_controller.cmdFaultReset();
+        }
+        ImGui::PopStyleColor(2);
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        // Frequency Setpoint Slider
+        if (m_fontBold) ImGui::PushFont(m_fontBold);
+        ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "SET FREQUENCY (REGISTER 0x2001)");
+        if (m_fontBold) ImGui::PopFont();
+        ImGui::Spacing();
+
+        float numInputW = ImGui::GetFontSize() * 7.5f;
+        ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x - numInputW - ImGui::GetStyle().ItemSpacing.x);
+        bool sliderChanged = ImGui::SliderFloat("##FreqSlider", &m_targetFreqHz, 0.0f, m_settings.motorMaxFreq, "%.2f Hz");
+        ImGui::PopItemWidth();
+
+        ImGui::SameLine();
+        ImGui::PushItemWidth(numInputW);
+        bool inputChanged = ImGui::InputFloat("##FreqInput", &m_targetFreqHz, 0.5f, 5.0f, "%.2f");
+        ImGui::PopItemWidth();
+
+        if (m_targetFreqHz < 0.0f) m_targetFreqHz = 0.0f;
+        if (m_targetFreqHz > m_settings.motorMaxFreq) m_targetFreqHz = m_settings.motorMaxFreq;
+
+        // Presets
+        ImGui::TextDisabled("Quick Presets:");
+        ImGui::SameLine();
+        float presetBtnW = ImGui::GetFontSize() * 3.6f;
+        if (ImGui::Button("0 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 0.0f; m_controller.cmdSetFrequencyHz(0.0f, m_settings.motorMaxFreq); }
+        ImGui::SameLine();
+        if (ImGui::Button("10 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 10.0f; m_controller.cmdSetFrequencyHz(10.0f, m_settings.motorMaxFreq); }
+        ImGui::SameLine();
+        if (ImGui::Button("25 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 25.0f; m_controller.cmdSetFrequencyHz(25.0f, m_settings.motorMaxFreq); }
+        ImGui::SameLine();
+        if (ImGui::Button("40 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 40.0f; m_controller.cmdSetFrequencyHz(40.0f, m_settings.motorMaxFreq); }
+        ImGui::SameLine();
+        if (ImGui::Button("50 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 50.0f; m_controller.cmdSetFrequencyHz(50.0f, m_settings.motorMaxFreq); }
+
+        ImGui::Spacing();
+
+        ImGui::Checkbox("Auto-apply when slider moves", &m_autoApplyFreq);
+        ImGui::SameLine();
+
+        if (ImGui::Button(" APPLY FREQUENCY (0x2001) ", ImVec2(0, 0)) || ((sliderChanged || inputChanged) && m_autoApplyFreq)) {
+            m_controller.cmdSetFrequencyHz(m_targetFreqHz, m_settings.motorMaxFreq);
+            m_lastSentFreq = m_targetFreqHz;
+        }
+
+        ImGui::Spacing();
+        ImGui::TextDisabled("Note: Ensure P00.01=2 (Modbus Run) and P00.06/P00.07=2 (Modbus Freq) on VFD keypad.");
+
+        ImGui::EndTable();
     }
-    ImGui::PopStyleColor(3);
-
-    ImGui::SameLine();
-
-    // START REVERSE (F6)
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.00f, 0.40f, 0.55f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.00f, 0.55f, 0.70f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.00f, 0.30f, 0.45f, 1.00f));
-    if (ImGui::Button(" RUN REVERSE [F6] ", ImVec2(btnWidth, btnHeight))) {
-        m_controller.cmdStartReverse();
-    }
-    ImGui::PopStyleColor(3);
-
-    ImGui::Spacing();
-
-    // DECEL STOP (Space)
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.60f, 0.45f, 0.00f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.75f, 0.55f, 0.00f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.50f, 0.35f, 0.00f, 1.00f));
-    if (ImGui::Button(" DECEL STOP [Space] ", ImVec2(btnWidth, btnHeight))) {
-        m_controller.cmdDecelStop();
-    }
-    ImGui::PopStyleColor(3);
-
-    ImGui::SameLine();
-
-    // COAST STOP / EMERGENCY STOP (Esc)
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.12f, 0.15f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90f, 0.20f, 0.25f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.60f, 0.08f, 0.10f, 1.00f));
-    if (ImGui::Button(" COAST STOP [Esc] ", ImVec2(btnWidth, btnHeight))) {
-        m_controller.cmdCoastStop();
-    }
-    ImGui::PopStyleColor(3);
-
-    ImGui::Spacing();
-
-    // FAULT RESET (F9)
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.40f, 0.20f, 0.60f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.55f, 0.30f, 0.75f, 1.00f));
-    if (ImGui::Button(" RESET FAULT [F9] ", ImVec2(ImGui::GetContentRegionAvail().x, btnHeight * 0.9f))) {
-        m_controller.cmdFaultReset();
-    }
-    ImGui::PopStyleColor(2);
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    // Frequency Setpoint Slider
-    if (m_fontBold) ImGui::PushFont(m_fontBold);
-    ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "SET FREQUENCY (REGISTER 0x2001)");
-    if (m_fontBold) ImGui::PopFont();
-    ImGui::Spacing();
-
-    float numInputW = ImGui::GetFontSize() * 7.5f;
-    ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x - numInputW - ImGui::GetStyle().ItemSpacing.x);
-    bool sliderChanged = ImGui::SliderFloat("##FreqSlider", &m_targetFreqHz, 0.0f, m_settings.motorMaxFreq, "%.2f Hz");
-    ImGui::PopItemWidth();
-
-    ImGui::SameLine();
-    ImGui::PushItemWidth(numInputW);
-    bool inputChanged = ImGui::InputFloat("##FreqInput", &m_targetFreqHz, 0.5f, 5.0f, "%.2f");
-    ImGui::PopItemWidth();
-
-    if (m_targetFreqHz < 0.0f) m_targetFreqHz = 0.0f;
-    if (m_targetFreqHz > m_settings.motorMaxFreq) m_targetFreqHz = m_settings.motorMaxFreq;
-
-    // Presets
-    ImGui::TextDisabled("Quick Presets:");
-    ImGui::SameLine();
-    float presetBtnW = ImGui::GetFontSize() * 3.6f;
-    if (ImGui::Button("0 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 0.0f; m_controller.cmdSetFrequencyHz(0.0f, m_settings.motorMaxFreq); }
-    ImGui::SameLine();
-    if (ImGui::Button("10 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 10.0f; m_controller.cmdSetFrequencyHz(10.0f, m_settings.motorMaxFreq); }
-    ImGui::SameLine();
-    if (ImGui::Button("25 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 25.0f; m_controller.cmdSetFrequencyHz(25.0f, m_settings.motorMaxFreq); }
-    ImGui::SameLine();
-    if (ImGui::Button("40 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 40.0f; m_controller.cmdSetFrequencyHz(40.0f, m_settings.motorMaxFreq); }
-    ImGui::SameLine();
-    if (ImGui::Button("50 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 50.0f; m_controller.cmdSetFrequencyHz(50.0f, m_settings.motorMaxFreq); }
-
-    ImGui::Spacing();
-
-    ImGui::Checkbox("Auto-apply when slider moves", &m_autoApplyFreq);
-    ImGui::SameLine();
-
-    if (ImGui::Button(" APPLY FREQUENCY (0x2001) ", ImVec2(0, 0)) || ((sliderChanged || inputChanged) && m_autoApplyFreq)) {
-        m_controller.cmdSetFrequencyHz(m_targetFreqHz, m_settings.motorMaxFreq);
-        m_lastSentFreq = m_targetFreqHz;
-    }
-
-    ImGui::Spacing();
-    ImGui::TextDisabled("Note: Ensure P00.01=2 (Modbus Run) and P00.06/P00.07=2 (Modbus Freq) on VFD keypad.");
-
-    ImGui::Columns(1);
 }
 
 void AppUI::renderWaveformTab() {
@@ -1194,7 +1231,7 @@ void AppUI::renderAboutModal() {
         if (m_fontBold) ImGui::PushFont(m_fontBold);
         ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "INVT Goodrive200A (GD200A) RS485 Tester");
         if (m_fontBold) ImGui::PopFont();
-        ImGui::TextDisabled("Version 1.3.1 (Dynamic Adaptive Scaling)");
+        ImGui::TextDisabled("Version 1.3.2 (Clean Layout)");
         ImGui::Separator();
         ImGui::Spacing();
 

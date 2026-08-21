@@ -142,15 +142,6 @@ public:
     void setSlaveId(uint8_t id) { m_slaveId = id; }
     uint8_t getSlaveId() const { return m_slaveId; }
 
-    void setAdapterMode(AdapterMode mode) { m_adapterMode = mode; }
-    AdapterMode getAdapterMode() const { return m_adapterMode; }
-    void setCD4069Timings(int preTxMs, int postTxMs) {
-        m_preTxDelayMs = preTxMs;
-        m_postTxDelayMs = postTxMs;
-    }
-    int getPreTxDelayMs() const { return m_preTxDelayMs; }
-    int getPostTxDelayMs() const { return m_postTxDelayMs; }
-
 private:
     void workerThreadFunc();
     void logPacket(bool isTx, const uint8_t* data, size_t length, const std::string& desc, bool isError = false);
@@ -171,9 +162,6 @@ private:
 
     SerialPort m_serial;
     uint8_t m_slaveId = 1;
-    std::atomic<AdapterMode> m_adapterMode{ AdapterMode::STANDARD_RS485 };
-    std::atomic<int> m_preTxDelayMs{ 2 };
-    std::atomic<int> m_postTxDelayMs{ 12 };
     std::atomic<int> m_pollIntervalMs{ 100 };
     std::atomic<bool> m_simulationMode{ false };
     std::atomic<bool> m_running{ false };

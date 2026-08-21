@@ -33,9 +33,6 @@ private:
     int m_selectedBaudIdx = 3;      // Index in BaudRates array (default 9600)
     int m_selectedParityIdx = 0;    // 0: None, 1: Odd, 2: Even
     int m_selectedStopBitsIdx = 0;  // 0: 1 bit, 1: 2 bits
-    int m_selectedAdapterModeIdx = 0; // 0: Direct USB-RS485 Dongle, 1: 4-Pin CD4069 / TTL Module
-    int m_cd4069PreTxMs = 2;        // Line pre-charge stabilization
-    int m_cd4069PostTxMs = 12;      // Turnaround RC decay delay
     int m_slaveId = 1;
     bool m_rtsToggle = false;
     bool m_simulationMode = false;

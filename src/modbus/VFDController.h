@@ -124,7 +124,7 @@ public:
     void cmdDecelStop();
     void cmdCoastStop();
     void cmdFaultReset();
-    void cmdSetFrequencyHz(float freqHz, float maxFreq = 50.0f);
+    void cmdSetFrequencyHz(float freqHz, float maxFreq = 50.0f, int scalingMode = 0, float offsetHz = 0.0f);
     void cmdSetControlWord(uint16_t controlWord);
 
     // Arbitrary Register Tools

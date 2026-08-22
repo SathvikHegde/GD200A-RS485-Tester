@@ -13,8 +13,11 @@ struct AppSettings {
     float uiScale = 1.25f;              // Real-time continuous font & UI scaling (0.75x to 2.50x)
     int themeIdx = Theme::THEME_CYBER_OBSIDIAN;
     int motorPoles = 4;                 // 2-pole (3000rpm), 4-pole (1500rpm), 6-pole (1000rpm)
+    float motorRatedPowerKw = 7.5f;     // P02.01 Rated motor power (for % to kW calculation)
     float motorRatedFreq = 50.0f;       // Base frequency (50Hz / 60Hz)
     float motorMaxFreq = 50.0f;         // P00.03 Upper limit
+    int freqScalingMode = 0;            // 0: 0-10000 (0-100% of P00.03), 1: 0.01Hz direct (0-5000)
+    float freqOffsetHz = 0.0f;          // Calibration offset (+/- Hz)
     int pollIntervalMs = 100;           // Background poll rate
     int readTimeoutMs = 250;            // RS485 read timeout
     bool autoReconnect = false;

@@ -145,19 +145,28 @@ void VFDController::cmdFaultReset() {
     }
 }
 
-void VFDController::cmdSetFrequencyHz(float freqHz, float maxFreq) {
+void VFDController::cmdSetFrequencyHz(float freqHz, float maxFreq, int scalingMode, float offsetHz) {
     if (maxFreq <= 0.0f) maxFreq = 50.0f;
-    float ratio = freqHz / maxFreq;
-    if (ratio < 0.0f) ratio = 0.0f;
-    if (ratio > 1.0f) ratio = 1.0f;
-    uint16_t rawVal = (uint16_t)(ratio * 10000.0f + 0.5f);
+    float effectiveFreq = freqHz + offsetHz;
+    if (effectiveFreq < 0.0f) effectiveFreq = 0.0f;
+    if (effectiveFreq > maxFreq) effectiveFreq = maxFreq;
+
+    uint16_t rawVal = 0;
+    if (scalingMode == 0) {
+        // Mode A: Standard GD200A Modbus formula (0-10000 = 0.00%-100.00% of P00.03)
+        float ratio = effectiveFreq / maxFreq;
+        rawVal = (uint16_t)(std::clamp(ratio, 0.0f, 1.0f) * 10000.0f + 0.5f);
+    } else {
+        // Mode B: Direct frequency resolution (1 unit = 0.01 Hz, e.g. 2500 = 25.00 Hz)
+        rawVal = (uint16_t)(std::clamp(effectiveFreq, 0.0f, maxFreq) * 100.0f + 0.5f);
+    }
 
     PendingCommand cmd;
     cmd.type = PendingCmdType::WRITE_REGISTER;
     cmd.address = GD200A::ADDR_CMD_FREQ;
     cmd.value = rawVal;
     char buf[64];
-    snprintf(buf, sizeof(buf), "Set Frequency %.2f Hz (Raw: %u)", freqHz, rawVal);
+    snprintf(buf, sizeof(buf), "Set Frequency %.2f Hz (Raw: %u, Mode: %d)", freqHz, rawVal, scalingMode);
     cmd.name = buf;
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
@@ -460,14 +469,17 @@ void VFDController::updateSimulation(float dtSeconds) {
     float outVolts = freqRatio * 380.0f;
     float outCurr = (m_simState.actualFreq > 0.1f) ? (3.5f + freqRatio * 11.2f) : 0.0f;
     int motorRPM = (int)(m_simState.actualFreq * 30.0f * 0.96f); // 4-pole motor
-    float outPower = (outVolts * outCurr * 1.732f * 0.85f) / 1000.0f;
+    float outPowerPercent = freqRatio * 75.0f;
+    int16_t simPowerRaw = (int16_t)(outPowerPercent * 10.0f);
+    float outTorquePercent = freqRatio * 65.0f;
+    int16_t simTorqueRaw = (int16_t)(outTorquePercent * 10.0f);
 
     m_simState.simParams[GD200A::ADDR_RUN_FREQ] = (uint16_t)(m_simState.actualFreq * 100.0f);
     m_simState.simParams[GD200A::ADDR_OUTPUT_VOLTAGE] = (uint16_t)outVolts;
     m_simState.simParams[GD200A::ADDR_OUTPUT_CURRENT] = (uint16_t)(outCurr * 10.0f);
     m_simState.simParams[GD200A::ADDR_OPERATION_SPEED] = (uint16_t)motorRPM;
-    m_simState.simParams[GD200A::ADDR_OUTPUT_POWER] = (uint16_t)(outPower * 10.0f);
-    m_simState.simParams[GD200A::ADDR_OUTPUT_TORQUE] = (uint16_t)(freqRatio * 65.0f * 10.0f);
+    m_simState.simParams[GD200A::ADDR_OUTPUT_POWER] = (uint16_t)simPowerRaw;
+    m_simState.simParams[GD200A::ADDR_OUTPUT_TORQUE] = (uint16_t)simTorqueRaw;
 }
 
 // -------------------------------------------------------------
@@ -694,8 +706,10 @@ void VFDController::workerThreadFunc() {
             t.outputVoltage = (float)m_simState.simParams[GD200A::ADDR_OUTPUT_VOLTAGE];
             t.outputCurrent = (float)m_simState.simParams[GD200A::ADDR_OUTPUT_CURRENT] / 10.0f;
             t.motorRPM = m_simState.simParams[GD200A::ADDR_OPERATION_SPEED];
-            t.outputPower = (float)m_simState.simParams[GD200A::ADDR_OUTPUT_POWER] / 10.0f;
-            t.outputTorque = (float)m_simState.simParams[GD200A::ADDR_OUTPUT_TORQUE] / 10.0f;
+            int16_t simPowerSigned = static_cast<int16_t>(m_simState.simParams[GD200A::ADDR_OUTPUT_POWER]);
+            t.outputPower = (float)simPowerSigned * 0.1f;
+            int16_t simTorqueSigned = static_cast<int16_t>(m_simState.simParams[GD200A::ADDR_OUTPUT_TORQUE]);
+            t.outputTorque = (float)simTorqueSigned * 0.1f;
 
             t.faultCode = m_simState.fault;
             t.isFaulted = (t.faultCode > 0);
@@ -739,8 +753,14 @@ void VFDController::workerThreadFunc() {
                     t.outputVoltage = (float)registers[3];
                     t.outputCurrent = (float)registers[4] / 10.0f;
                     t.motorRPM = registers[5];
-                    t.outputPower = (float)registers[6] / 10.0f;
-                    t.outputTorque = (float)registers[7] / 10.0f;
+
+                    // Signed 16-bit integers for Power and Torque (-300.0% to +300.0%)
+                    int16_t rawPowerSigned = static_cast<int16_t>(registers[6]);
+                    t.outputPower = (float)rawPowerSigned * 0.1f;
+
+                    int16_t rawTorqueSigned = static_cast<int16_t>(registers[7]);
+                    t.outputTorque = (float)rawTorqueSigned * 0.1f;
+
                     t.isRunning = (t.runFreq > 0.05f);
 
                     auto now = std::chrono::high_resolution_clock::now();

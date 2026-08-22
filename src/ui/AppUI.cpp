@@ -551,10 +551,12 @@ void AppUI::renderDashboardTab() {
             renderMetricCard("DC BUS VOLTAGE", valBuf, "V DC", ImVec4(0.20f, 0.80f, 1.00f, 1.0f), "Capacitor Bank (~540V)");
 
             ImGui::TableNextColumn();
-            snprintf(valBuf, sizeof(valBuf), "%.2f", telemetry.outputPower);
-            char subTorque[64];
-            snprintf(subTorque, sizeof(subTorque), "Torque: %.1f %%", telemetry.outputTorque);
-            renderMetricCard("OUTPUT POWER", valBuf, "kW", Theme::COLOR_GREEN_RUN, subTorque);
+            snprintf(valBuf, sizeof(valBuf), "%+.1f", telemetry.outputPower);
+            char subPower[64];
+            float ratedKw = m_settings.motorRatedPowerKw;
+            float actualKw = (telemetry.outputPower / 100.0f) * ratedKw;
+            snprintf(subPower, sizeof(subPower), "%.2f kW (Rated: %.1fkW) | Trq: %+.1f%%", actualKw, ratedKw, telemetry.outputTorque);
+            renderMetricCard("OUTPUT POWER", valBuf, "%", Theme::COLOR_GREEN_RUN, subPower);
 
             ImGui::EndTable();
         }
@@ -656,15 +658,15 @@ void AppUI::renderDashboardTab() {
         ImGui::TextDisabled("Quick Presets:");
         ImGui::SameLine();
         float presetBtnW = ImGui::GetFontSize() * 3.6f;
-        if (ImGui::Button("0 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 0.0f; m_controller.cmdSetFrequencyHz(0.0f, m_settings.motorMaxFreq); }
+        if (ImGui::Button("0 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 0.0f; m_controller.cmdSetFrequencyHz(0.0f, m_settings.motorMaxFreq, m_settings.freqScalingMode, m_settings.freqOffsetHz); }
         ImGui::SameLine();
-        if (ImGui::Button("10 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 10.0f; m_controller.cmdSetFrequencyHz(10.0f, m_settings.motorMaxFreq); }
+        if (ImGui::Button("10 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 10.0f; m_controller.cmdSetFrequencyHz(10.0f, m_settings.motorMaxFreq, m_settings.freqScalingMode, m_settings.freqOffsetHz); }
         ImGui::SameLine();
-        if (ImGui::Button("25 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 25.0f; m_controller.cmdSetFrequencyHz(25.0f, m_settings.motorMaxFreq); }
+        if (ImGui::Button("25 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 25.0f; m_controller.cmdSetFrequencyHz(25.0f, m_settings.motorMaxFreq, m_settings.freqScalingMode, m_settings.freqOffsetHz); }
         ImGui::SameLine();
-        if (ImGui::Button("40 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 40.0f; m_controller.cmdSetFrequencyHz(40.0f, m_settings.motorMaxFreq); }
+        if (ImGui::Button("40 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 40.0f; m_controller.cmdSetFrequencyHz(40.0f, m_settings.motorMaxFreq, m_settings.freqScalingMode, m_settings.freqOffsetHz); }
         ImGui::SameLine();
-        if (ImGui::Button("50 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 50.0f; m_controller.cmdSetFrequencyHz(50.0f, m_settings.motorMaxFreq); }
+        if (ImGui::Button("50 Hz", ImVec2(presetBtnW, 0))) { m_targetFreqHz = 50.0f; m_controller.cmdSetFrequencyHz(50.0f, m_settings.motorMaxFreq, m_settings.freqScalingMode, m_settings.freqOffsetHz); }
 
         ImGui::Spacing();
 
@@ -672,12 +674,27 @@ void AppUI::renderDashboardTab() {
         ImGui::SameLine();
 
         if (ImGui::Button(" APPLY FREQUENCY (0x2001) ", ImVec2(0, 0)) || ((sliderChanged || inputChanged) && m_autoApplyFreq)) {
-            m_controller.cmdSetFrequencyHz(m_targetFreqHz, m_settings.motorMaxFreq);
+            m_controller.cmdSetFrequencyHz(m_targetFreqHz, m_settings.motorMaxFreq, m_settings.freqScalingMode, m_settings.freqOffsetHz);
             m_lastSentFreq = m_targetFreqHz;
         }
 
         ImGui::Spacing();
-        ImGui::TextDisabled("Note: Ensure P00.01=2 (Modbus Run) and P00.06/P00.07=2 (Modbus Freq) on VFD keypad.");
+
+        uint16_t rawTx = 0;
+        float effHz = m_targetFreqHz + m_settings.freqOffsetHz;
+        if (m_settings.freqScalingMode == 0) {
+            float r = (m_settings.motorMaxFreq > 0.0f) ? (effHz / m_settings.motorMaxFreq) : 0.0f;
+            rawTx = (uint16_t)(std::clamp(r, 0.0f, 1.0f) * 10000.0f + 0.5f);
+        } else {
+            rawTx = (uint16_t)(std::clamp(effHz, 0.0f, m_settings.motorMaxFreq) * 100.0f + 0.5f);
+        }
+
+        ImGui::TextDisabled("Modbus 0x2001 Transmitted: %u (0x%04X) | Mode: %s %s",
+            rawTx, rawTx,
+            (m_settings.freqScalingMode == 0) ? "0..10000 (0.00%..100.00% of P00.03)" : "0..5000 (0.01 Hz Direct)",
+            (std::abs(m_settings.freqOffsetHz) > 0.001f) ? "(Offset Active)" : "");
+
+        ImGui::TextDisabled("Note: Ensure P00.01=2 (Modbus Run) and P00.06/P00.07=8 or 2 (Modbus Freq) on keypad.");
 
         ImGui::EndTable();
     }
@@ -1483,6 +1500,25 @@ void AppUI::renderSettingsModal() {
 
                 ImGui::SliderFloat("Base Motor Frequency", &m_settings.motorRatedFreq, 40.0f, 100.0f, "%.1f Hz");
                 ImGui::SliderFloat("Max Frequency Limit (P00.03)", &m_settings.motorMaxFreq, 10.0f, 120.0f, "%.1f Hz");
+                ImGui::SliderFloat("Rated Motor Power (P02.01)", &m_settings.motorRatedPowerKw, 0.1f, 250.0f, "%.1f kW");
+
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+
+                ImGui::TextColored(Theme::COLOR_CYAN_ACCENT, "Modbus Frequency (0x2001) Scaling & Calibration:");
+                ImGui::Spacing();
+
+                const char* freqModes[] = {
+                    "Mode A: 0..10000 = 0.00%..100.00% of P00.03 (GD200A Standard)",
+                    "Mode B: 0.01 Hz Direct (0..5000 = 0.00..50.00 Hz)"
+                };
+                ImGui::Combo("0x2001 Modbus Scaling", &m_settings.freqScalingMode, freqModes, IM_ARRAYSIZE(freqModes));
+
+                ImGui::SliderFloat("Frequency Calibration Offset", &m_settings.freqOffsetHz, -5.0f, +5.0f, "%+.2f Hz");
+                ImGui::SameLine();
+                if (ImGui::SmallButton(" Reset to 0 ")) m_settings.freqOffsetHz = 0.0f;
+                ImGui::TextDisabled("Compensates for fixed frequency offset between software and inverter display.");
 
                 ImGui::Spacing();
                 ImGui::Separator();
